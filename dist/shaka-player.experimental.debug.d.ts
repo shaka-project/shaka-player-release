@@ -2468,6 +2468,16 @@ declare namespace shaka.polyfill {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/dist/shaka-player.experimental.debug.externs.js
 declare namespace shaka.polyfill {
+  class ElementClosest {
+    private noStructuralTyping_shaka_polyfill_ElementClosest : any;
+    /**
+     * Install the polyfill if needed.
+     */
+    static install ( ) : void ;
+  }
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/dist/shaka-player.experimental.debug.externs.js
+declare namespace shaka.polyfill {
   /**
    * A polyfill to add support for EncryptionScheme queries in EME.
    * Because this polyfill can't know what schemes the UA or CDM actually support,
@@ -4113,7 +4123,8 @@ declare namespace shaka.ui {
     container : HTMLElement ;
     /**
      * Ends an in-progress mouse interaction, if there is one, as if the user had
-     * released the button with the bar where it currently is.
+     * released the button with the bar where it currently is.  A keyboard-based
+     * change started by changeTo() that is still waiting to end is ended too.
      * This lets other controls, such as the keyboard ones, take over from a drag
      * that is still in progress.  The pointer stops driving the bar until the
      * button is pressed again, and the mouseup that ends the drag is ignored.
@@ -7406,7 +7417,8 @@ container : HTMLElement ;
     changeTo (value : number ) : any ;
     /**
      * Ends an in-progress mouse interaction, if there is one, so that other
-     * controls can take over from a drag that is still in progress.
+     * controls can take over from a drag that is still in progress.  A
+     * keyboard-based change started by changeTo() is ended too.
      */
     endMouseInteraction ( ) : any ;
     getMax ( ) : number ;

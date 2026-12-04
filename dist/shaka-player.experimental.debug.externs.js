@@ -6143,6 +6143,17 @@ shaka.polyfill.Aria = class {
   static install() {}
 };
 /**
+ * @summary A polyfill for Element.closest() and Element.matches() on old
+ * browsers, such as webOS 3 TVs (Chromium 38) and Safari before 9.
+ */
+shaka.polyfill.ElementClosest = class {
+  /**
+   * Install the polyfill if needed.
+   * @return {undefined}
+   */
+  static install() {}
+};
+/**
  * A polyfill to add support for EncryptionScheme queries in EME.
  * Because this polyfill can't know what schemes the UA or CDM actually support,
  * it assumes support for the historically-supported schemes of each well-known
@@ -6998,7 +7009,8 @@ shaka.ui.RangeElement = class extends shaka.ui.Element {
   changeTo(value) {}
   /**
    * Ends an in-progress mouse interaction, if there is one, as if the user had
-   * released the button with the bar where it currently is.
+   * released the button with the bar where it currently is.  A keyboard-based
+   * change started by changeTo() that is still waiting to end is ended too.
    * This lets other controls, such as the keyboard ones, take over from a drag
    * that is still in progress.  The pointer stops driving the bar until the
    * button is pressed again, and the mouseup that ends the drag is ignored.

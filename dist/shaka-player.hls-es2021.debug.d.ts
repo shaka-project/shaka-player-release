@@ -1783,6 +1783,16 @@ declare namespace shaka {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/dist/shaka-player.hls-es2021.debug.externs.js
 declare namespace shaka.polyfill {
+  class ElementClosest {
+    private noStructuralTyping_shaka_polyfill_ElementClosest : any;
+    /**
+     * Install the polyfill if needed.
+     */
+    static install ( ) : void ;
+  }
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/dist/shaka-player.hls-es2021.debug.externs.js
+declare namespace shaka.polyfill {
   /**
    * A polyfill to add support for EncryptionScheme queries in EME.
    * Because this polyfill can't know what schemes the UA or CDM actually support,

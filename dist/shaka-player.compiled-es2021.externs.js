@@ -5745,6 +5745,17 @@ shaka.polyfill = class {
   static register(polyfill, priority) {}
 };
 /**
+ * @summary A polyfill for Element.closest() and Element.matches() on old
+ * browsers, such as webOS 3 TVs (Chromium 38) and Safari before 9.
+ */
+shaka.polyfill.ElementClosest = class {
+  /**
+   * Install the polyfill if needed.
+   * @return {undefined}
+   */
+  static install() {}
+};
+/**
  * A polyfill to add support for EncryptionScheme queries in EME.
  * Because this polyfill can't know what schemes the UA or CDM actually support,
  * it assumes support for the historically-supported schemes of each well-known
