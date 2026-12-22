@@ -4199,7 +4199,8 @@ shaka.Player = class extends shaka.util.FakeEventTarget {
    */
   preload(assetUri, startTime, mimeType, config, throwOnPreloadNotSupported) {}
   /**
-   * Calls |destroy| on each PreloadManager object this player has created.
+   * Waits for every preload still tracked by this player to finish cleanup,
+   * including those whose destruction has already started.
    * @return {undefined}
    */
   destroyAllPreloads() {}

@@ -112,7 +112,8 @@ declare namespace shaka {
      */
     destroy ( ) : Promise < any > ;
     /**
-     * Calls |destroy| on each PreloadManager object this player has created.
+     * Waits for every preload still tracked by this player to finish cleanup,
+     * including those whose destruction has already started.
      */
     destroyAllPreloads ( ) : void ;
     /**

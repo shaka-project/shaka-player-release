@@ -1,3 +1,3 @@
 # Shaka Player Demo - Release Version
 
-Version v5.3.9
+Version v5.3.10
