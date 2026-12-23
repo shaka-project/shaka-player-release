@@ -357,6 +357,7 @@ shaka.util.Error.Code = {
   'TRANSMUXING_NO_VIDEO_DATA': 3023,
   'STREAMING_NOT_ALLOWED': 3024,
   'BUFFER_WRITE_OUT_OF_BOUNDS': 3025,
+  'UNSUPPORTED_PROTOBUF_DATA': 3026,
   'UNABLE_TO_GUESS_MANIFEST_TYPE': 4000,
   'DASH_INVALID_XML': 4001,
   'DASH_NO_SEGMENT_INFO': 4002,
@@ -462,6 +463,10 @@ shaka.util.Error.Code = {
   'DOWNLOAD_SIZE_CALLBACK_ERROR': 9015,
   'MODIFY_OPERATION_NOT_SUPPORTED': 9016,
   'INDEXED_DB_INIT_TIMED_OUT': 9017,
+  'CANNOT_REMOVE_ORPHANS_WHILE_STORING': 9018,
+  'CANNOT_RESUME_WHILE_STORING': 9019,
+  'CANNOT_RESUME_CHANGED_CONTENT': 9020,
+  'SEGMENT_NOT_STORED': 9021,
   'CS_IMA_SDK_MISSING': 10000,
   'SS_IMA_SDK_MISSING': 10002,
   'CURRENT_DAI_REQUEST_NOT_FINISHED': 10004,
@@ -1142,6 +1147,13 @@ shaka.text.Cue.prototype.textCombineUpright;
      */
 shaka.text.Cue.prototype.visibility;
 /**
+     * The bidirectional embedding level of the cue, as a CSS unicode-bidi
+     * value: "embed", "bidi-override", "isolate", or an empty string to not
+     * open an additional level.
+     * @type {string}
+     */
+shaka.text.Cue.prototype.unicodeBidi;
+/**
      * Text decoration. A combination of underline, overline
      * and line through. Empty array means no decoration.
      * @type {!Array<!shaka.text.Cue.textDecoration>}
@@ -1199,6 +1211,27 @@ shaka.text.Cue.prototype.lineBreak;
      * @type {?string}
      */
 shaka.text.Cue.prototype.rubyTag;
+/**
+     * The position of a ruby annotation, or of the annotations of a ruby
+     * annotation container, relative to the line of their base.  Null for the
+     * default position of the browser.
+     * @type {?shaka.text.Cue.rubyPosition}
+     */
+shaka.text.Cue.prototype.rubyPosition;
+/**
+     * The alignment of ruby annotations and their bases, as a CSS ruby-align
+     * value, or an empty string for the default alignment of the browser.
+     * @type {string}
+     */
+shaka.text.Cue.prototype.rubyAlign;
+/**
+     * The space reserved for ruby annotations on each line of the cue, as a
+     * position, which is "before", "after", "both" or "outside", followed by
+     * the font size of the annotations, like "outside 50%".  An empty string
+     * reserves no space.
+     * @type {string}
+     */
+shaka.text.Cue.prototype.rubyReserve;
 /**
      * The number of horizontal and vertical cells into which the Root Container
      * Region area is divided.
@@ -1319,6 +1352,17 @@ shaka.text.Cue.textDecoration = {
   'UNDERLINE': 'underline',
   'LINE_THROUGH': 'line-through',
   'OVERLINE': 'overline'
+};
+/**
+ * The positions of ruby annotations.  Before and after are relative to the
+ * block progression of the line, and outside is before on the first line of
+ * a paragraph and after on its other lines.
+ * @enum {string}
+ */
+shaka.text.Cue.rubyPosition = {
+  'BEFORE': 'before',
+  'AFTER': 'after',
+  'OUTSIDE': 'outside'
 };
 /**
  * An interface to standardize how objects are destroyed.
@@ -1568,6 +1612,10 @@ shaka.abr.SimpleAbrManager = class {
    * @override
    */
   configure(config) {}
+  /**
+   * @override
+   */
+  setPlayerInterface(playerInterface) {}
 };
 /**
  * @summary DataViewReader abstracts a DataView object.
@@ -1803,6 +1851,19 @@ shaka.cea.Mp4CeaParser = class {
   constructor() {}
 };
 /**
+ * @summary
+ * Parser for exponential Golomb codes, a variable-bit width number encoding
+ * scheme used by h264.
+ * Based on https://github.com/videojs/mux.js/blob/main/lib/utils/exp-golomb.js
+ */
+shaka.util.ExpGolomb = class {
+  /**
+   * @param {!Uint8Array} data
+   * @param {boolean=} convertEbsp2rbsp
+   */
+  constructor(data, convertEbsp2rbsp) {}
+};
+/**
  */
 shaka.metadata.Metadata = class {
   /**
@@ -1872,19 +1933,6 @@ shaka.metadata.Id3Utils = class {
    * @override
    */
   parse(data) {}
-};
-/**
- * @summary
- * Parser for exponential Golomb codes, a variable-bit width number encoding
- * scheme used by h264.
- * Based on https://github.com/videojs/mux.js/blob/main/lib/utils/exp-golomb.js
- */
-shaka.util.ExpGolomb = class {
-  /**
-   * @param {!Uint8Array} data
-   * @param {boolean=} convertEbsp2rbsp
-   */
-  constructor(data, convertEbsp2rbsp) {}
 };
 /**
  * @see https://en.wikipedia.org/wiki/MPEG_transport_stream
@@ -2013,7 +2061,8 @@ shaka.config.CrossBoundaryStrategy = {
 /**
  * Preset font families for the subtitles.  Each value is a CSS
  * <code>font-family</code> that lists several fonts, so a similar one is
- * found on every platform.
+ * found on every platform.  They are the font families of the subtitles of
+ * YouTube.
  * @enum {string}
  */
 shaka.config.FontFamily = {
@@ -2021,7 +2070,10 @@ shaka.config.FontFamily = {
   'MONOSPACED_SERIF': '"Courier New", Courier, "Nimbus Mono L", "Cutive Mono", monospace',
   'PROPORTIONAL_SERIF': '"Times New Roman", Times, Georgia, Cambria, "PT Serif Caption", serif',
   'MONOSPACED_SANS_SERIF': '"Deja Vu Sans Mono", "Lucida Console", Monaco, Consolas, "PT Mono", monospace',
-  'PROPORTIONAL_SANS_SERIF': 'Roboto, Arial, Helvetica, Verdana, "PT Sans Caption", sans-serif'
+  'PROPORTIONAL_SANS_SERIF': 'Roboto, Arial, Helvetica, Verdana, "PT Sans Caption", sans-serif',
+  'CASUAL': '"Comic Sans MS", Impact, Handlee, fantasy',
+  'CURSIVE': '"Monotype Corsiva", "URW Chancery L", "Apple Chancery", "Dancing Script", cursive',
+  'SMALL_CAPITALS': 'Arial, Helvetica, Verdana, "Marcellus SC", sans-serif'
 };
 /**
  * @enum {string}
@@ -2031,7 +2083,8 @@ shaka.config.MsfVersion = {
   'DRAFT_18': 'draft-18',
   'DRAFT_20': 'draft-20',
   'DRAFT_21': 'draft-21',
-  'DRAFT_22': 'draft-22'
+  'DRAFT_22': 'draft-22',
+  'DRAFT_23': 'draft-23'
 };
 /**
  * @enum {number}
@@ -2253,9 +2306,12 @@ shaka.net.NetworkingEngine = class extends shaka.util.FakeEventTarget {
    * @param {shaka.extern.SchemePlugin} plugin
    * @param {number=} priority
    * @param {boolean=} progressSupport
+   * @param {boolean=} streamingSupport Whether the plugin passes the data to
+   *   the request's streamDataCallback while it is downloaded.  Low latency
+   *   optimizations that need it are only used with such a plugin.
    * @return {undefined}
    */
-  static registerScheme(scheme, plugin, priority, progressSupport) {}
+  static registerScheme(scheme, plugin, priority, progressSupport, streamingSupport) {}
   /**
    * Removes a scheme plugin.
    * @param {string} scheme
@@ -2888,9 +2944,8 @@ shaka.media.SegmentIndex = class {
    * element. Returns null if we do not find a segment at the
    * requested time.
    * The first segment returned by the iterator _MUST_ be an independent
-   * segment.  Assumes that only partial references can be dependent, based on
-   * RFC 8216 rev 13, section 8.1: "Each (non-Partial) Media Segment in a Media
-   * Playlist will contain at least one independent frame."
+   * segment, unless allowNonIndependent is true. Full references can also
+   * be dependent, for example when an MSF object contains a single frame.
    * @param {number} time
    * @param {boolean=} allowNonIndependent
    * @param {boolean=} reverse
@@ -4404,6 +4459,30 @@ shaka.Player = class extends shaka.util.FakeEventTarget {
    * @return {boolean}
    */
   isVideoOnly() {}
+  /**
+   * Check if only audio is being played, i.e. the current variant has no
+   * video.  This is the case for audio-only content (see
+   * <code>isAudioOnly()</code>), but also when only the audio of content with
+   * video is played, e.g. adaptation falls back to an audio-only variant of an
+   * HLS master playlist at very low bandwidths, or it was selected.
+   * <p>
+   * With src= or remote playback, the content and what is played can't be
+   * told apart, so this is the same as <code>isAudioOnly()</code>.
+   * @return {boolean}
+   */
+  isPlayingAudioOnly() {}
+  /**
+   * Check if only video is being played, i.e. the current variant has no
+   * audio, neither as a separate stream nor muxed into the video stream.  This
+   * is the case for video-only content (see <code>isVideoOnly()</code>), but
+   * also when only the video of content with audio is played, e.g. a
+   * video-only variant of an HLS master playlist was selected.
+   * <p>
+   * With src= or remote playback, the content and what is played can't be
+   * told apart, so this is the same as <code>isVideoOnly()</code>.
+   * @return {boolean}
+   */
+  isPlayingVideoOnly() {}
   /**
    * Get the range of time (in seconds) that seeking is allowed. If the player
    * has not loaded content and the manifest is HLS, this will return a range

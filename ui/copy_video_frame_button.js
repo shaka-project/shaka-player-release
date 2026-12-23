@@ -85,6 +85,8 @@ shaka.ui.CopyVideoFrameButton = class extends shaka.ui.Element {
         [
           'unloading',
           'loaded',
+          'variantchanged',
+          'adaptation',
         ], () => {
           this.checkAvailability();
         });
@@ -135,5 +137,15 @@ shaka.ui.CopyVideoFrameButton.Factory = class {
 };
 
 
+/**
+ * @private
+ * @const
+ */
+shaka.ui.CopyVideoFrameButton.factory_ =
+  new shaka.ui.CopyVideoFrameButton.Factory();
+
+shaka.ui.Controls.registerElement(
+    'copy_video_frame', shaka.ui.CopyVideoFrameButton.factory_);
+
 shaka.ui.OverflowMenu.registerElement(
-    'copy_video_frame', new shaka.ui.CopyVideoFrameButton.Factory());
+    'copy_video_frame', shaka.ui.CopyVideoFrameButton.factory_);

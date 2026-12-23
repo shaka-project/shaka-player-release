@@ -172,7 +172,9 @@ shakaDemo.Config = class {
         .addArrayStringInput_('preferredKeySystems',
             'drm.preferredKeySystems')
         .addBoolInput_('Keep DRM engine on detach',
-            'drm.keepDrmEngineOnDetach');
+            'drm.keepDrmEngineOnDetach')
+        .addBoolInput_('Use session locator',
+            'drm.useSessionLocator');
     const advanced = shakaDemoMain.getConfiguration().drm.advanced || {};
     const addDRMAdvancedField = (name, valueName, suggestions,
         arrayString = false) => {
@@ -325,6 +327,7 @@ shakaDemo.Config = class {
       'DRAFT_20': 'draft-20',
       'DRAFT_21': 'draft-21',
       'DRAFT_22': 'draft-22',
+      'DRAFT_23': 'draft-23',
     };
 
     const docLink = this.resolveExternLink_('.ManifestConfiguration');
@@ -333,6 +336,8 @@ shakaDemo.Config = class {
             'manifest.msf.fingerprintUri')
         .addArrayStringInput_('Namespaces',
             'manifest.msf.namespaces')
+        .addTextInput_('Catalog track name',
+            'manifest.msf.catalogTrackName')
         .addTextInput_('Authorization token',
             'manifest.msf.authorizationToken')
         .addSelectInput_('MoQ version used in the connection',
@@ -393,7 +398,11 @@ shakaDemo.Config = class {
             'abr.advanced.droppedFramesInterval',
             /* canBeDecimal= */ true)
         .addNumberInput_('Dropped Frames Ban Duration',
-            'abr.advanced.droppedFramesBanDuration');
+            'abr.advanced.droppedFramesBanDuration')
+        .addNumberInput_('Min Buffer Ahead To Upgrade',
+            'abr.minBufferAheadToUpgrade',
+            /* canBeDecimal= */ true,
+            /* canBeZero= */ true);
     this.addRestrictionsSection_('abr', 'Adaptation Restrictions');
   }
 
@@ -445,6 +454,7 @@ shakaDemo.Config = class {
             'textDisplayer.fontFamily',
             fontFamilyOptions,
             fontFamilyOptionNames)
+        .addTextInput_('Font variant', 'textDisplayer.fontVariant')
         .addTextInput_('Font color', 'textDisplayer.fontColor')
         .addNumberInput_('Font opacity',
             'textDisplayer.fontOpacity',
@@ -454,6 +464,12 @@ shakaDemo.Config = class {
         .addTextInput_('Background color', 'textDisplayer.backgroundColor')
         .addNumberInput_('Background opacity',
             'textDisplayer.backgroundOpacity',
+            /* canBeDecimal= */ true,
+            /* canBeZero= */ true,
+            /* canBeUnset= */ true)
+        .addTextInput_('Window color', 'textDisplayer.windowColor')
+        .addNumberInput_('Window opacity',
+            'textDisplayer.windowOpacity',
             /* canBeDecimal= */ true,
             /* canBeZero= */ true,
             /* canBeUnset= */ true)
@@ -558,16 +574,14 @@ shakaDemo.Config = class {
             'ads.customPlayheadTracker')
         .addBoolInput_('Skip play detection',
             'ads.skipPlayDetection')
-        .addBoolInput_('Supports multiple media elements',
-            'ads.supportsMultipleMediaElements')
+        .addNumberInput_('Max concurrent media elements',
+            'ads.maxConcurrentMediaElements')
         .addBoolInput_('Ignore HLS Interstitial',
             'ads.disableHLSInterstitial')
         .addBoolInput_('Ignore DASH Interstitial',
             'ads.disableDASHInterstitial')
         .addBoolInput_('Ignore SVTA ad creative signaling',
             'ads.disableSVTA')
-        .addBoolInput_('Allow preload on DOM elements',
-            'ads.allowPreloadOnDomElements')
         .addBoolInput_('Allow start in the middle of an interstitial',
             'ads.allowStartInMiddleOfInterstitial')
         .addBoolInput_('Disable tracking events',
@@ -610,7 +624,12 @@ shakaDemo.Config = class {
             repeatModeOptions,
             repeatModeOptionNames)
         .addBoolInput_('Auto play next item',
-            'queue.autoPlayNext');
+            'queue.autoPlayNext')
+        .addNumberInput_('Delay before auto playing next item',
+            'queue.autoPlayNextDelay',
+            /* canBeDecimal= */ true,
+            /* canBeZero= */ true,
+            /* canBeUnset= */ true);
   }
 
   /** @private */
@@ -628,8 +647,6 @@ shakaDemo.Config = class {
     const docLink = this.resolveExternLink_('.SpeechToTextConfiguration');
     this.addSection_('Speech to text', docLink);
     this.addBoolInput_('Speech to text', 'accessibility.speechToText.enabled')
-        .addNumberInput_('Max text length (characters)',
-            'accessibility.speechToText.maxTextLength')
         .addBoolInput_('Performed locally on the user’s device',
             'accessibility.speechToText.processLocally')
         .addArrayStringInput_('Languages to translate into',
@@ -1080,6 +1097,7 @@ shakaDemo.Config = class {
       label: '',
       channelCount: 2,
       codec: '',
+      accessibilityPurpose: '',
     }), (container, entry, index) => {
       this.addPrefTextField_(container, 'Language', entry['language'] || '',
           (v) => makeChange(index, 'language', v));
@@ -1095,6 +1113,9 @@ shakaDemo.Config = class {
       this.addPrefBoolField_(container, 'Spatial Audio',
           entry['spatialAudio'] || false,
           (v) => makeChange(index, 'spatialAudio', v || undefined));
+      this.addPrefTextField_(container, 'Accessibility Purpose',
+          entry['accessibilityPurpose'] || '',
+          (v) => makeChange(index, 'accessibilityPurpose', v));
     });
   }
 
@@ -1116,6 +1137,7 @@ shakaDemo.Config = class {
       language: '',
       role: '',
       format: '',
+      accessibilityPurpose: '',
     }), (container, entry, index) => {
       this.addPrefTextField_(container, 'Language', entry['language'] || '',
           (v) => makeChange(index, 'language', v));
@@ -1125,6 +1147,9 @@ shakaDemo.Config = class {
           (v) => makeChange(index, 'format', v));
       this.addPrefBoolField_(container, 'Forced', entry['forced'] || false,
           (v) => makeChange(index, 'forced', v || undefined));
+      this.addPrefTextField_(container, 'Accessibility Purpose',
+          entry['accessibilityPurpose'] || '',
+          (v) => makeChange(index, 'accessibilityPurpose', v));
     });
   }
 
@@ -1211,6 +1236,17 @@ shakaDemo.Config = class {
       'cubemap': 'Cubemap',
     };
 
+    const vrStereoLayoutOptions = {
+      'mono': 'mono',
+      'top-bottom': 'top-bottom',
+      'left-right': 'left-right',
+    };
+    const vrStereoLayoutNames = {
+      'mono': 'Mono',
+      'top-bottom': 'Top-Bottom',
+      'left-right': 'Left-Right',
+    };
+
     const docLink = this.resolveExternLink_('.UIConfiguration');
     this.addSection_('UI', docLink)
         .addUISelectInput_('Audio Track Label Format',
@@ -1222,6 +1258,7 @@ shakaDemo.Config = class {
             trackLabelFormatOptions,
             trackLabelFormatNames)
         .addUIBoolInput_('Add Seek Bar', 'addSeekBar')
+        .addUIBoolInput_('Seek With Mouse Wheel', 'enableSeekBarWheel')
         .addUIBoolInput_('Enable custom context Menu', 'customContextMenu')
         .addUIBoolInput_('Clear Buffer On Quality Change',
             'clearBufferOnQualityChange')
@@ -1249,6 +1286,8 @@ shakaDemo.Config = class {
         .addUINumberInput_('Keyboard Large Seek Distance (sec)',
             'keyboardLargeSeekDistance',
             /* canBeDecimal= */ false)
+        .addUINumberInput_('Hold To Speed Up Rate', 'holdToSpeedUpRate',
+            /* canBeDecimal= */ true)
         .addUIBoolInput_('Show Audio Channel Count Variants',
             'showAudioChannelCountVariants')
         .addUIBoolInput_('Seek On Taps', 'seekOnTaps')
@@ -1278,8 +1317,16 @@ shakaDemo.Config = class {
             'defaultVrProjectionMode',
             vrProjectionModeOptions,
             vrProjectionModeNames)
+        .addUISelectInput_('Default VR Stereo Layout',
+            'defaultVrStereoLayout',
+            vrStereoLayoutOptions,
+            vrStereoLayoutNames)
+        .addUINumberInput_('VR Stereo Text Disparity',
+            'vrStereoTextDisparity',
+            /* canBeDecimal= */ true)
         .addUIBoolInput_('Enable VR Device Motion', 'enableVrDeviceMotion')
         .addUIBoolInput_('Enable VR Wheel Zoom', 'enableVrWheelZoom')
+        .addUIBoolInput_('Enable VR Pad', 'enableVrPad')
         .addUIBoolInput_('Prefer Video Fullscreen In VisionOS',
             'preferVideoFullScreenInVisionOS')
         .addUIBoolInput_('Cast Android Receiver Compatible',
@@ -1312,7 +1359,13 @@ shakaDemo.Config = class {
             'captionsFontScaleFactors')
         .addUIArrayStringInput_('Captions Style Elements',
             'captionsStyleElements')
-        .addUIBoolInput_('Show buffering spinner', 'showBufferingSpinner');
+        .addUIBoolInput_('Show buffering spinner', 'showBufferingSpinner')
+        .addUIBoolInput_('Show up next', 'showUpNext')
+        .addUITextInput_('Save Screenshot Format',
+            'saveScreenshotFormat')
+        .addUINumberInput_('Save Screenshot Quality',
+            'saveScreenshotQuality',
+            /* canBeDecimal= */ true);
   }
 
   /** @private */
@@ -1383,6 +1436,8 @@ shakaDemo.Config = class {
     this.addSection_('UI: Shortcuts', docLink)
         .addUITextInput_('Small Rewind', 'shortcuts.small_rewind')
         .addUITextInput_('Small Fast Forward', 'shortcuts.small_fast_forward')
+        .addUITextInput_('Seek Backward', 'shortcuts.seek_backward')
+        .addUITextInput_('Seek Forward', 'shortcuts.seek_forward')
         .addUITextInput_('Large Rewind', 'shortcuts.large_rewind')
         .addUITextInput_('Large Fast Forward', 'shortcuts.large_fast_forward')
         .addUITextInput_('Home', 'shortcuts.home')
@@ -1398,7 +1453,21 @@ shakaDemo.Config = class {
         .addUITextInput_('Play', 'shortcuts.play')
         .addUITextInput_('Take Screenshot', 'shortcuts.take_screenshot')
         .addUITextInput_('Last Frame', 'shortcuts.last_frame')
-        .addUITextInput_('Next Frame', 'shortcuts.next_frame');
+        .addUITextInput_('Next Frame', 'shortcuts.next_frame')
+        .addUITextInput_('Previous Video', 'shortcuts.previous_video')
+        .addUITextInput_('Next Video', 'shortcuts.next_video')
+        .addUITextInput_('Previous Chapter', 'shortcuts.previous_chapter')
+        .addUITextInput_('Next Chapter', 'shortcuts.next_chapter')
+        .addUITextInput_('Increase Captions Size',
+            'shortcuts.increase_captions_size')
+        .addUITextInput_('Decrease Captions Size',
+            'shortcuts.decrease_captions_size')
+        .addUITextInput_('VR Look Left', 'shortcuts.vr_look_left')
+        .addUITextInput_('VR Look Right', 'shortcuts.vr_look_right')
+        .addUITextInput_('VR Look Up', 'shortcuts.vr_look_up')
+        .addUITextInput_('VR Look Down', 'shortcuts.vr_look_down')
+        .addUITextInput_('VR Zoom In', 'shortcuts.vr_zoom_in')
+        .addUITextInput_('VR Zoom Out', 'shortcuts.vr_zoom_out');
   }
 
   /** @private */

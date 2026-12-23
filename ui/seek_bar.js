@@ -41,26 +41,6 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
           'shaka-show-controls-on-mouse-over',
         ]);
 
-    // Seek through the same path as the keyboard controls.  The generic
-    // range wheel handler only changes the bar and schedules a seek, allowing
-    // playback updates to overwrite the value before that seek runs.
-    this.eventManager.listen(this.container, 'wheel', (e) => {
-      const event = /** @type {!WheelEvent} */ (e);
-      if (event.ctrlKey || event.metaKey || !event.deltaY ||
-          this.bar.disabled || !this.controls.isOpaque() ||
-          !this.video.duration || !this.isShowing()) {
-        return;
-      }
-
-      event.preventDefault();
-      const range = this.player.seekRange();
-      const currentTime = this.controls.isSeeking() ?
-          this.getValue() : this.video.currentTime;
-      const newTime = currentTime + (event.deltaY > 0 ? -1 : 1);
-      this.controls.seekTo(
-          Math.max(range.start, Math.min(range.end, newTime)), false);
-    });
-
     /** @private {!HTMLElement} */
     this.adMarkerContainer_ = shaka.util.Dom.createHTMLElement('div');
     this.adMarkerContainer_.classList.add('shaka-ad-markers');
@@ -180,7 +160,7 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
     this.lastThumbnailPendingRequest_ = null;
 
     /**
-     * True if the bar is moving due to touchscreen events.
+     * True if a finger is moving the bar.
      *
      * @private {boolean}
      */
@@ -263,6 +243,12 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
       this.controls.hideSettingsMenus();
     });
 
+    shaka.ui.Utils.onForcedColorsChange(this.eventManager, () => {
+      this.update();
+      this.markAdBreaks_();
+      this.markChapters_();
+    });
+
     this.eventManager.listen(
         this.adManager, shaka.ads.Utils.AD_STARTED, () => {
           if (!this.shouldBeDisplayed_()) {
@@ -296,7 +282,14 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
           this.hideThumbnailTimeContainer_();
         });
 
-    this.eventManager.listen(this.bar, 'mousemove', (event) => {
+    // The preview follows a hovering mouse or pen.  A finger does not hover:
+    // while it drags the bar, onChange() shows the preview, and onChangeEnd()
+    // hides it.
+    this.eventManager.listen(this.bar, 'pointermove', (e) => {
+      const event = /** @type {!PointerEvent} */ (e);
+      if (event.pointerType == 'touch') {
+        return;
+      }
       this.hoverClientX_ = event.clientX;
       if (this.controls.anySettingsMenusAreOpen()) {
         this.hideThumbnailTimeContainer_();
@@ -306,11 +299,37 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
       this.showThumbnailAtValue_(value);
     });
 
-    this.eventManager.listen(this.container, 'mouseleave', () => {
+    this.eventManager.listen(this.container, 'pointerleave', (e) => {
+      // A finger leaves when it is lifted.
+      if (/** @type {!PointerEvent} */ (e).pointerType == 'touch') {
+        return;
+      }
       this.hoverClientX_ = null;
       this.hideThumbnailTimer_.stop();
       this.hideThumbnailTimer_.tickNow();
     });
+
+    if (this.config_.enableSeekBarWheel) {
+      // Seek through the same path as the keyboard controls.  The generic
+      // range wheel handler only changes the bar and schedules a seek, allowing
+      // playback updates to overwrite the value before that seek runs.
+      this.eventManager.listen(this.container, 'wheel', (e) => {
+        const event = /** @type {!WheelEvent} */ (e);
+        if (event.ctrlKey || event.metaKey || !event.deltaY ||
+            this.bar.disabled || !this.controls.isOpaque() ||
+            !this.video.duration || !this.isShowing()) {
+          return;
+        }
+
+        event.preventDefault();
+        const range = this.player.seekRange();
+        const currentTime = this.controls.isSeeking() ?
+            this.getValue() : this.video.currentTime;
+        const newTime = currentTime + (event.deltaY > 0 ? -1 : 1);
+        this.controls.seekTo(
+            Math.max(range.start, Math.min(range.end, newTime)), false);
+      });
+    }
 
     this.eventManager.listen(this.bar, 'keydown', () => {
       this.valueBeforeKeyPress_ = this.getValue();
@@ -381,7 +400,7 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
    * Called by the base class when user interaction with the input element
    * begins.
    *
-   * @param {boolean=} fromTouchEvent
+   * @param {boolean=} fromTouchEvent True if a finger drives the bar.
    * @override
    */
   onChangeStart(fromTouchEvent = false) {
@@ -488,7 +507,7 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
    * @override
    */
   update() {
-    const colors = this.config_.seekBarColors;
+    const colors = this.getColors_();
     const currentTime = this.getValue();
     const bufferedLength = this.video.buffered.length;
     let bufferedStart = 0;
@@ -523,6 +542,7 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
     if (rangeChanged) {
       this.refreshThumbnail_();
     }
+    this.updateValueText_(seekRange);
 
     if (!this.shouldBeDisplayed_()) {
       shaka.ui.Utils.setDisplay(this.container, false);
@@ -556,7 +576,7 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
         this.makeColor_(colors.base, bufferEndFraction),
       ];
       this.container.style.background =
-          'linear-gradient(' + gradient.join(',') + ')';
+          `linear-gradient(${gradient.join(',')})`;
     }
   }
 
@@ -573,7 +593,7 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
     const seekRange = this.player.seekRange();
     const seekRangeSize = seekRange.end - seekRange.start;
     const rects = [];
-    const adBreakColor = this.config_.seekBarColors.adBreaks;
+    const adBreakColor = this.getColors_().adBreaks;
     let postRollAd = false;
     for (const point of this.adCuePoints_) {
       // Post-roll ads are marked as starting at -1 in CS IMA ads.
@@ -614,7 +634,7 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
    * @private
    */
   markChapters_() {
-    const color = this.config_.seekBarColors.chapters;
+    const color = this.getColors_().chapters;
 
     const chapters = this.controls.getChapters();
 
@@ -685,13 +705,38 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
 
 
   /**
+   * In forced colors mode, the configured colors are replaced with system
+   * colors, so that the seek bar follows the user's palette.  Markers stay
+   * disabled if they are disabled in the configuration.
+   *
+   * @return {shaka.extern.UISeekBarColors}
+   * @private
+   */
+  getColors_() {
+    const colors = this.config_.seekBarColors;
+    if (!shaka.ui.Utils.isForcedColorsActive()) {
+      return colors;
+    }
+    // Markers are drawn as gaps in the track.
+    const markerColor = (color) =>
+      (!color || color === 'transparent') ? color : 'Canvas';
+    return {
+      base: 'GrayText',
+      buffered: 'CanvasText',
+      played: 'Highlight',
+      adBreaks: markerColor(colors.adBreaks),
+      chapters: markerColor(colors.chapters),
+    };
+  }
+
+  /**
    * @param {string} color
    * @param {number} fraction
    * @return {string}
    * @private
    */
   makeColor_(color, fraction) {
-    return color + ' ' + (fraction * 100) + '%';
+    return `${color} ${fraction * 100}%`;
   }
 
   /**
@@ -777,6 +822,57 @@ shaka.ui.SeekBar = class extends shaka.ui.RangeElement {
   /** @override */
   updateLocalizedStrings() {
     this.bar.ariaLabel = this.localization.resolve(shaka.ui.Locales.Ids.SEEK);
+    this.updateValueText_(this.player.seekRange());
+  }
+
+  /**
+   * Gives screen readers a spoken form of the position, e.g. "20 minutes,
+   * 34 seconds of 45 minutes", instead of the raw number of seconds.  It is
+   * left out where the browser can not put a duration into words.
+   *
+   * @param {{start: number, end: number}} seekRange
+   * @private
+   */
+  updateValueText_(seekRange) {
+    const LocIds = shaka.ui.Locales.Ids;
+    const Utils = shaka.ui.Utils;
+    const locales = Array.from(this.localization.getCurrentLocales());
+    const seekRangeSize = seekRange.end - seekRange.start;
+    const value = Math.min(
+        Math.max(this.getValue(), seekRange.start), seekRange.end);
+
+    let text = null;
+    if (isFinite(seekRangeSize) && seekRangeSize > 0) {
+      if (this.player.isDynamic()) {
+        // Like the presentation time, count down from the live edge, and
+        // consider it live when less than 1 second behind it.
+        const behindLive = Math.floor(seekRange.end - value);
+        const time = Utils.buildAccessibleTimeString(behindLive, locales);
+        if (time != null) {
+          text = behindLive >= 1 ?
+              this.localization.resolve(LocIds.BEHIND_LIVE)
+                  .replace('[TIME]', time) :
+              this.localization.resolve(LocIds.LIVE);
+        }
+      } else {
+        const currentTime = Utils.buildAccessibleTimeString(
+            value - seekRange.start, locales);
+        const duration = Utils.buildAccessibleTimeString(
+            seekRangeSize, locales);
+        if (currentTime != null && duration != null) {
+          text = this.localization.resolve(LocIds.SEEK_BAR_VALUE_TEXT)
+              .replace('[CURRENT_TIME]', currentTime)
+              .replace('[DURATION]', duration);
+        }
+      }
+    }
+
+    // This runs on every time update; only touch the DOM on a change.
+    if (text == null) {
+      this.bar.removeAttribute('aria-valuetext');
+    } else if (this.bar.getAttribute('aria-valuetext') != text) {
+      this.bar.setAttribute('aria-valuetext', text);
+    }
   }
 
   /**

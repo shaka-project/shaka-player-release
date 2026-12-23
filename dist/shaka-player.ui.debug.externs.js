@@ -697,6 +697,7 @@ shaka.util.Error.Code = {
   'TRANSMUXING_NO_VIDEO_DATA': 3023,
   'STREAMING_NOT_ALLOWED': 3024,
   'BUFFER_WRITE_OUT_OF_BOUNDS': 3025,
+  'UNSUPPORTED_PROTOBUF_DATA': 3026,
   'UNABLE_TO_GUESS_MANIFEST_TYPE': 4000,
   'DASH_INVALID_XML': 4001,
   'DASH_NO_SEGMENT_INFO': 4002,
@@ -802,6 +803,10 @@ shaka.util.Error.Code = {
   'DOWNLOAD_SIZE_CALLBACK_ERROR': 9015,
   'MODIFY_OPERATION_NOT_SUPPORTED': 9016,
   'INDEXED_DB_INIT_TIMED_OUT': 9017,
+  'CANNOT_REMOVE_ORPHANS_WHILE_STORING': 9018,
+  'CANNOT_RESUME_WHILE_STORING': 9019,
+  'CANNOT_RESUME_CHANGED_CONTENT': 9020,
+  'SEGMENT_NOT_STORED': 9021,
   'CS_IMA_SDK_MISSING': 10000,
   'SS_IMA_SDK_MISSING': 10002,
   'CURRENT_DAI_REQUEST_NOT_FINISHED': 10004,
@@ -1339,6 +1344,13 @@ shaka.text.Cue.prototype.textCombineUpright;
      */
 shaka.text.Cue.prototype.visibility;
 /**
+     * The bidirectional embedding level of the cue, as a CSS unicode-bidi
+     * value: "embed", "bidi-override", "isolate", or an empty string to not
+     * open an additional level.
+     * @type {string}
+     */
+shaka.text.Cue.prototype.unicodeBidi;
+/**
      * Text decoration. A combination of underline, overline
      * and line through. Empty array means no decoration.
      * @type {!Array<!shaka.text.Cue.textDecoration>}
@@ -1396,6 +1408,27 @@ shaka.text.Cue.prototype.lineBreak;
      * @type {?string}
      */
 shaka.text.Cue.prototype.rubyTag;
+/**
+     * The position of a ruby annotation, or of the annotations of a ruby
+     * annotation container, relative to the line of their base.  Null for the
+     * default position of the browser.
+     * @type {?shaka.text.Cue.rubyPosition}
+     */
+shaka.text.Cue.prototype.rubyPosition;
+/**
+     * The alignment of ruby annotations and their bases, as a CSS ruby-align
+     * value, or an empty string for the default alignment of the browser.
+     * @type {string}
+     */
+shaka.text.Cue.prototype.rubyAlign;
+/**
+     * The space reserved for ruby annotations on each line of the cue, as a
+     * position, which is "before", "after", "both" or "outside", followed by
+     * the font size of the annotations, like "outside 50%".  An empty string
+     * reserves no space.
+     * @type {string}
+     */
+shaka.text.Cue.prototype.rubyReserve;
 /**
      * The number of horizontal and vertical cells into which the Root Container
      * Region area is divided.
@@ -1516,6 +1549,17 @@ shaka.text.Cue.textDecoration = {
   'UNDERLINE': 'underline',
   'LINE_THROUGH': 'line-through',
   'OVERLINE': 'overline'
+};
+/**
+ * The positions of ruby annotations.  Before and after are relative to the
+ * block progression of the line, and outside is before on the first line of
+ * a paragraph and after on its other lines.
+ * @enum {string}
+ */
+shaka.text.Cue.rubyPosition = {
+  'BEFORE': 'before',
+  'AFTER': 'after',
+  'OUTSIDE': 'outside'
 };
 /**
  * An interface to standardize how objects are destroyed.
@@ -1765,6 +1809,10 @@ shaka.abr.SimpleAbrManager = class {
    * @override
    */
   configure(config) {}
+  /**
+   * @override
+   */
+  setPlayerInterface(playerInterface) {}
 };
 /**
  * @abstract
@@ -1783,6 +1831,225 @@ shaka.config.CodecSwitchingStrategy = {
   'RELOAD': 'reload',
   'SMOOTH': 'smooth'
 };
+/**
+ * @summary DataViewReader abstracts a DataView object.
+ */
+shaka.util.DataViewReader = class {
+  /**
+   * @param {BufferSource} data
+   * @param {shaka.util.DataViewReader.Endianness} endianness The endianness.
+   */
+  constructor(data, endianness) {}
+  /**
+   * @return {boolean} True if the reader has more data, false otherwise.
+   */
+  hasMoreData() {}
+  /**
+   * Gets the current byte position.
+   * @return {number}
+   */
+  getPosition() {}
+  /**
+   * Gets the byte length of the DataView.
+   * @return {number}
+   */
+  getLength() {}
+  /**
+   * Reads an unsigned 8 bit integer, and advances the reader.
+   * @return {number} The integer.
+   */
+  readUint8() {}
+  /**
+   * Reads an unsigned 16 bit integer, and advances the reader.
+   * @return {number} The integer.
+   */
+  readUint16() {}
+  /**
+   * Reads an unsigned 32 bit integer, and advances the reader.
+   * @return {number} The integer.
+   */
+  readUint32() {}
+  /**
+   * Reads a signed 32 bit integer, and advances the reader.
+   * @return {number} The integer.
+   */
+  readInt32() {}
+  /**
+   * Reads an unsigned 64 bit integer, and advances the reader.
+   * @return {number} The integer.
+   */
+  readUint64() {}
+  /**
+   * Reads the specified number of raw bytes.
+   * @param {number} bytes The number of bytes to read.
+   * @param {boolean} clone True to clone the data into a new buffer, false to
+   *   create a view on the existing buffer.  Creating a view on the existing
+   *   buffer will keep the entire buffer in memory so long as the view is
+   *   reachable.  Use false for temporary values, and true for values that
+   *   need to outlive the underlying buffer.
+   * @return {!Uint8Array}
+   */
+  readBytes(bytes, clone) {}
+  /**
+   * Skips the specified number of bytes.
+   * @param {number} bytes The number of bytes to skip.
+   * @return {undefined}
+   */
+  skip(bytes) {}
+  /**
+   * Rewinds the specified number of bytes.
+   * @param {number} bytes The number of bytes to rewind.
+   * @return {undefined}
+   */
+  rewind(bytes) {}
+  /**
+   * Seeks to a specified position.
+   * @param {number} position The desired byte position within the DataView.
+   * @return {undefined}
+   */
+  seek(position) {}
+  /**
+   * Keeps reading until it reaches a byte that equals to zero.  The text is
+   * assumed to be UTF-8.
+   * @return {string}
+   */
+  readTerminatedString() {}
+};
+/**
+ * Endianness.
+ * @enum {number}
+ */
+shaka.util.DataViewReader.Endianness = {
+  'BIG_ENDIAN': 0,
+  'LITTLE_ENDIAN': 1
+};
+/**
+ */
+shaka.util.Mp4Parser = class {
+  constructor() {}
+  /**
+   * Declare a box type as a Box.
+   * @param {string} type
+   * @param {!shaka.util.Mp4Parser.CallbackType} definition
+   * @return {!shaka.util.Mp4Parser}
+   */
+  box(type, definition) {}
+  /**
+   * Declare multiple box types as Basic Boxes.
+   * @param {!Array<string>} types
+   * @param {!shaka.util.Mp4Parser.CallbackType} definition
+   * @return {!shaka.util.Mp4Parser}
+   */
+  boxes(types, definition) {}
+  /**
+   * Declare a box type as a Full Box.
+   * @param {string} type
+   * @param {!shaka.util.Mp4Parser.CallbackType} definition
+   * @return {!shaka.util.Mp4Parser}
+   */
+  fullBox(type, definition) {}
+  /**
+   * Declare multiple box types as Full Boxes.
+   * @param {!Array<string>} types
+   * @param {!shaka.util.Mp4Parser.CallbackType} definition
+   * @return {!shaka.util.Mp4Parser}
+   */
+  fullBoxes(types, definition) {}
+  /**
+   * Stop parsing.  Useful for extracting information from partial segments and
+   * avoiding an out-of-bounds error once you find what you are looking for.
+   * @return {undefined}
+   */
+  stop() {}
+  /**
+   * Parse the given data using the added callbacks.
+   * @param {!BufferSource} data
+   * @param {boolean=} partialOkay If true, allow reading partial payloads
+   *   from some boxes. If the goal is a child box, we can sometimes find it
+   *   without enough data to find all child boxes.
+   * @param {boolean=} stopOnPartial If true, stop reading if an incomplete
+   *   box is detected.
+   * @return {undefined}
+   */
+  parse(data, partialOkay, stopOnPartial) {}
+  /**
+   * Parse the next box on the current level.
+   * @param {number} absStart The absolute start position in the original
+   *   byte array.
+   * @param {!shaka.util.DataViewReader} reader
+   * @param {boolean=} partialOkay If true, allow reading partial payloads
+   *   from some boxes. If the goal is a child box, we can sometimes find it
+   *   without enough data to find all child boxes.
+   * @param {boolean=} stopOnPartial If true, stop reading if an incomplete
+   *   box is detected.
+   * @return {undefined}
+   */
+  parseNext(absStart, reader, partialOkay, stopOnPartial) {}
+  /**
+   * A callback that tells the Mp4 parser to treat the body of a box as a series
+   * of boxes. The number of boxes is limited by the size of the parent box.
+   * @param {!shaka.extern.ParsedBox} box
+   * @return {undefined}
+   */
+  static children(box) {}
+  /**
+   * A callback that tells the Mp4 parser to treat the body of a box as a sample
+   * description. A sample description box has a fixed number of children. The
+   * number of children is represented by a 4 byte unsigned integer. Each child
+   * is a box.
+   * @param {!shaka.extern.ParsedBox} box
+   * @return {undefined}
+   */
+  static sampleDescription(box) {}
+  /**
+   * A callback that tells the Mp4 parser to treat the body of a box as a visual
+   * sample entry.  A visual sample entry has some fixed-sized fields
+   * describing the video codec parameters, followed by an arbitrary number of
+   * appended children.  Each child is a box.
+   * @param {!shaka.extern.ParsedBox} box
+   * @return {undefined}
+   */
+  static visualSampleEntry(box) {}
+  /**
+   * A callback that tells the Mp4 parser to treat the body of a box as a audio
+   * sample entry.  A audio sample entry has some fixed-sized fields
+   * describing the audio codec parameters, followed by an arbitrary number of
+   * appended children.  Each child is a box.
+   * @param {!shaka.extern.ParsedBox} box
+   * @return {undefined}
+   */
+  static audioSampleEntry(box) {}
+  /**
+   * Create a callback that tells the Mp4 parser to treat the body of a box as a
+   * binary blob and to parse the body's contents using the provided callback.
+   * @param {function(!Uint8Array)} callback
+   * @param {boolean} clone True to clone the data into a new buffer, false to
+   *   create a view on the existing buffer.  Creating a view on the existing
+   *   buffer will keep the entire buffer in memory so long as the view is
+   *   reachable.  Use false for temporary values, and true for values that
+   *   need to outlive the underlying buffer.
+   * @return {!shaka.util.Mp4Parser.CallbackType}
+   */
+  static allData(callback, clone) {}
+  /**
+   * Convert an integer type from a box into an ascii string name.
+   * Useful for debugging.
+   * @param {number} type The type of the box, a uint32.
+   * @return {string}
+   */
+  static typeToString(type) {}
+  /**
+   * Find the header size of the box.
+   * Useful for modifying boxes in place or finding the exact offset of a field.
+   * @param {shaka.extern.ParsedBox} box
+   * @return {number}
+   */
+  static headerSize(box) {}
+};
+/**
+ * @typedef {function(!shaka.extern.ParsedBox)}
+ */
+shaka.util.Mp4Parser.CallbackType;
 /**
  * A utility to wrap abortable operations.  Note that these are not cancelable.
  * Cancellation implies undoing what has been done so far, whereas aborting only
@@ -1915,9 +2182,12 @@ shaka.net.NetworkingEngine = class extends shaka.util.FakeEventTarget {
    * @param {shaka.extern.SchemePlugin} plugin
    * @param {number=} priority
    * @param {boolean=} progressSupport
+   * @param {boolean=} streamingSupport Whether the plugin passes the data to
+   *   the request's streamDataCallback while it is downloaded.  Low latency
+   *   optimizations that need it are only used with such a plugin.
    * @return {undefined}
    */
-  static registerScheme(scheme, plugin, priority, progressSupport) {}
+  static registerScheme(scheme, plugin, priority, progressSupport, streamingSupport) {}
   /**
    * Removes a scheme plugin.
    * @param {string} scheme
@@ -2163,225 +2433,6 @@ shaka.net.NetworkingEngine.OnRetry;
  * A callback function called on every request
  */
 shaka.net.NetworkingEngine.OnResponse;
-/**
- * @summary DataViewReader abstracts a DataView object.
- */
-shaka.util.DataViewReader = class {
-  /**
-   * @param {BufferSource} data
-   * @param {shaka.util.DataViewReader.Endianness} endianness The endianness.
-   */
-  constructor(data, endianness) {}
-  /**
-   * @return {boolean} True if the reader has more data, false otherwise.
-   */
-  hasMoreData() {}
-  /**
-   * Gets the current byte position.
-   * @return {number}
-   */
-  getPosition() {}
-  /**
-   * Gets the byte length of the DataView.
-   * @return {number}
-   */
-  getLength() {}
-  /**
-   * Reads an unsigned 8 bit integer, and advances the reader.
-   * @return {number} The integer.
-   */
-  readUint8() {}
-  /**
-   * Reads an unsigned 16 bit integer, and advances the reader.
-   * @return {number} The integer.
-   */
-  readUint16() {}
-  /**
-   * Reads an unsigned 32 bit integer, and advances the reader.
-   * @return {number} The integer.
-   */
-  readUint32() {}
-  /**
-   * Reads a signed 32 bit integer, and advances the reader.
-   * @return {number} The integer.
-   */
-  readInt32() {}
-  /**
-   * Reads an unsigned 64 bit integer, and advances the reader.
-   * @return {number} The integer.
-   */
-  readUint64() {}
-  /**
-   * Reads the specified number of raw bytes.
-   * @param {number} bytes The number of bytes to read.
-   * @param {boolean} clone True to clone the data into a new buffer, false to
-   *   create a view on the existing buffer.  Creating a view on the existing
-   *   buffer will keep the entire buffer in memory so long as the view is
-   *   reachable.  Use false for temporary values, and true for values that
-   *   need to outlive the underlying buffer.
-   * @return {!Uint8Array}
-   */
-  readBytes(bytes, clone) {}
-  /**
-   * Skips the specified number of bytes.
-   * @param {number} bytes The number of bytes to skip.
-   * @return {undefined}
-   */
-  skip(bytes) {}
-  /**
-   * Rewinds the specified number of bytes.
-   * @param {number} bytes The number of bytes to rewind.
-   * @return {undefined}
-   */
-  rewind(bytes) {}
-  /**
-   * Seeks to a specified position.
-   * @param {number} position The desired byte position within the DataView.
-   * @return {undefined}
-   */
-  seek(position) {}
-  /**
-   * Keeps reading until it reaches a byte that equals to zero.  The text is
-   * assumed to be UTF-8.
-   * @return {string}
-   */
-  readTerminatedString() {}
-};
-/**
- * Endianness.
- * @enum {number}
- */
-shaka.util.DataViewReader.Endianness = {
-  'BIG_ENDIAN': 0,
-  'LITTLE_ENDIAN': 1
-};
-/**
- */
-shaka.util.Mp4Parser = class {
-  constructor() {}
-  /**
-   * Declare a box type as a Box.
-   * @param {string} type
-   * @param {!shaka.util.Mp4Parser.CallbackType} definition
-   * @return {!shaka.util.Mp4Parser}
-   */
-  box(type, definition) {}
-  /**
-   * Declare multiple box types as Basic Boxes.
-   * @param {!Array<string>} types
-   * @param {!shaka.util.Mp4Parser.CallbackType} definition
-   * @return {!shaka.util.Mp4Parser}
-   */
-  boxes(types, definition) {}
-  /**
-   * Declare a box type as a Full Box.
-   * @param {string} type
-   * @param {!shaka.util.Mp4Parser.CallbackType} definition
-   * @return {!shaka.util.Mp4Parser}
-   */
-  fullBox(type, definition) {}
-  /**
-   * Declare multiple box types as Full Boxes.
-   * @param {!Array<string>} types
-   * @param {!shaka.util.Mp4Parser.CallbackType} definition
-   * @return {!shaka.util.Mp4Parser}
-   */
-  fullBoxes(types, definition) {}
-  /**
-   * Stop parsing.  Useful for extracting information from partial segments and
-   * avoiding an out-of-bounds error once you find what you are looking for.
-   * @return {undefined}
-   */
-  stop() {}
-  /**
-   * Parse the given data using the added callbacks.
-   * @param {!BufferSource} data
-   * @param {boolean=} partialOkay If true, allow reading partial payloads
-   *   from some boxes. If the goal is a child box, we can sometimes find it
-   *   without enough data to find all child boxes.
-   * @param {boolean=} stopOnPartial If true, stop reading if an incomplete
-   *   box is detected.
-   * @return {undefined}
-   */
-  parse(data, partialOkay, stopOnPartial) {}
-  /**
-   * Parse the next box on the current level.
-   * @param {number} absStart The absolute start position in the original
-   *   byte array.
-   * @param {!shaka.util.DataViewReader} reader
-   * @param {boolean=} partialOkay If true, allow reading partial payloads
-   *   from some boxes. If the goal is a child box, we can sometimes find it
-   *   without enough data to find all child boxes.
-   * @param {boolean=} stopOnPartial If true, stop reading if an incomplete
-   *   box is detected.
-   * @return {undefined}
-   */
-  parseNext(absStart, reader, partialOkay, stopOnPartial) {}
-  /**
-   * A callback that tells the Mp4 parser to treat the body of a box as a series
-   * of boxes. The number of boxes is limited by the size of the parent box.
-   * @param {!shaka.extern.ParsedBox} box
-   * @return {undefined}
-   */
-  static children(box) {}
-  /**
-   * A callback that tells the Mp4 parser to treat the body of a box as a sample
-   * description. A sample description box has a fixed number of children. The
-   * number of children is represented by a 4 byte unsigned integer. Each child
-   * is a box.
-   * @param {!shaka.extern.ParsedBox} box
-   * @return {undefined}
-   */
-  static sampleDescription(box) {}
-  /**
-   * A callback that tells the Mp4 parser to treat the body of a box as a visual
-   * sample entry.  A visual sample entry has some fixed-sized fields
-   * describing the video codec parameters, followed by an arbitrary number of
-   * appended children.  Each child is a box.
-   * @param {!shaka.extern.ParsedBox} box
-   * @return {undefined}
-   */
-  static visualSampleEntry(box) {}
-  /**
-   * A callback that tells the Mp4 parser to treat the body of a box as a audio
-   * sample entry.  A audio sample entry has some fixed-sized fields
-   * describing the audio codec parameters, followed by an arbitrary number of
-   * appended children.  Each child is a box.
-   * @param {!shaka.extern.ParsedBox} box
-   * @return {undefined}
-   */
-  static audioSampleEntry(box) {}
-  /**
-   * Create a callback that tells the Mp4 parser to treat the body of a box as a
-   * binary blob and to parse the body's contents using the provided callback.
-   * @param {function(!Uint8Array)} callback
-   * @param {boolean} clone True to clone the data into a new buffer, false to
-   *   create a view on the existing buffer.  Creating a view on the existing
-   *   buffer will keep the entire buffer in memory so long as the view is
-   *   reachable.  Use false for temporary values, and true for values that
-   *   need to outlive the underlying buffer.
-   * @return {!shaka.util.Mp4Parser.CallbackType}
-   */
-  static allData(callback, clone) {}
-  /**
-   * Convert an integer type from a box into an ascii string name.
-   * Useful for debugging.
-   * @param {number} type The type of the box, a uint32.
-   * @return {string}
-   */
-  static typeToString(type) {}
-  /**
-   * Find the header size of the box.
-   * Useful for modifying boxes in place or finding the exact offset of a field.
-   * @param {shaka.extern.ParsedBox} box
-   * @return {number}
-   */
-  static headerSize(box) {}
-};
-/**
- * @typedef {function(!shaka.extern.ParsedBox)}
- */
-shaka.util.Mp4Parser.CallbackType;
 /**
  * A set of variants that we want to adapt between.
  * @final
@@ -3346,9 +3397,8 @@ shaka.media.SegmentIndex = class {
    * element. Returns null if we do not find a segment at the
    * requested time.
    * The first segment returned by the iterator _MUST_ be an independent
-   * segment.  Assumes that only partial references can be dependent, based on
-   * RFC 8216 rev 13, section 8.1: "Each (non-Partial) Media Segment in a Media
-   * Playlist will contain at least one independent frame."
+   * segment, unless allowNonIndependent is true. Full references can also
+   * be dependent, for example when an MSF object contains a single frame.
    * @param {number} time
    * @param {boolean=} allowNonIndependent
    * @param {boolean=} reverse
@@ -3513,7 +3563,8 @@ shaka.config.CharacterEdgeStyle = {
 /**
  * Preset font families for the subtitles.  Each value is a CSS
  * <code>font-family</code> that lists several fonts, so a similar one is
- * found on every platform.
+ * found on every platform.  They are the font families of the subtitles of
+ * YouTube.
  * @enum {string}
  */
 shaka.config.FontFamily = {
@@ -3521,7 +3572,10 @@ shaka.config.FontFamily = {
   'MONOSPACED_SERIF': '"Courier New", Courier, "Nimbus Mono L", "Cutive Mono", monospace',
   'PROPORTIONAL_SERIF': '"Times New Roman", Times, Georgia, Cambria, "PT Serif Caption", serif',
   'MONOSPACED_SANS_SERIF': '"Deja Vu Sans Mono", "Lucida Console", Monaco, Consolas, "PT Mono", monospace',
-  'PROPORTIONAL_SANS_SERIF': 'Roboto, Arial, Helvetica, Verdana, "PT Sans Caption", sans-serif'
+  'PROPORTIONAL_SANS_SERIF': 'Roboto, Arial, Helvetica, Verdana, "PT Sans Caption", sans-serif',
+  'CASUAL': '"Comic Sans MS", Impact, Handlee, fantasy',
+  'CURSIVE': '"Monotype Corsiva", "URW Chancery L", "Apple Chancery", "Dancing Script", cursive',
+  'SMALL_CAPITALS': 'Arial, Helvetica, Verdana, "Marcellus SC", sans-serif'
 };
 /**
  * @enum {string}
@@ -3531,7 +3585,8 @@ shaka.config.MsfVersion = {
   'DRAFT_18': 'draft-18',
   'DRAFT_20': 'draft-20',
   'DRAFT_21': 'draft-21',
-  'DRAFT_22': 'draft-22'
+  'DRAFT_22': 'draft-22',
+  'DRAFT_23': 'draft-23'
 };
 /**
  * @enum {number}
@@ -4373,6 +4428,30 @@ shaka.Player = class extends shaka.util.FakeEventTarget {
    */
   isVideoOnly() {}
   /**
+   * Check if only audio is being played, i.e. the current variant has no
+   * video.  This is the case for audio-only content (see
+   * <code>isAudioOnly()</code>), but also when only the audio of content with
+   * video is played, e.g. adaptation falls back to an audio-only variant of an
+   * HLS master playlist at very low bandwidths, or it was selected.
+   * <p>
+   * With src= or remote playback, the content and what is played can't be
+   * told apart, so this is the same as <code>isAudioOnly()</code>.
+   * @return {boolean}
+   */
+  isPlayingAudioOnly() {}
+  /**
+   * Check if only video is being played, i.e. the current variant has no
+   * audio, neither as a separate stream nor muxed into the video stream.  This
+   * is the case for video-only content (see <code>isVideoOnly()</code>), but
+   * also when only the video of content with audio is played, e.g. a
+   * video-only variant of an HLS master playlist was selected.
+   * <p>
+   * With src= or remote playback, the content and what is played can't be
+   * told apart, so this is the same as <code>isVideoOnly()</code>.
+   * @return {boolean}
+   */
+  isPlayingVideoOnly() {}
+  /**
    * Get the range of time (in seconds) that seeking is allowed. If the player
    * has not loaded content and the manifest is HLS, this will return a range
    * from 0 to 0.
@@ -5097,19 +5176,29 @@ shaka.ads.Utils.AD_CONTENT_ATTACH_REQUESTED;
 shaka.ads.InterstitialAd = class extends shaka.ads.AbstractAd {
   /**
    * @param {HTMLMediaElement} video
-   * @param {shaka.extern.AdInterstitial} interstitial
+   * @param {!Object} interstitial The shaka.ads.Interstitial that describes
+   *   the ad. The constructor is part of the generated externs, which cannot
+   *   name the internal type.
    * @param {function()} onSkip
    * @param {number} sequenceLength
    * @param {number} adPosition
    * @param {boolean} isUsingAnotherMediaElement
+   * @param {?{start: number, end: ?number}=} range The part of the media
+   *   that is this ad, when the ad is not the whole media: its start and its
+   *   end in the media, in seconds, or a null end if the ad runs to the end
+   *   of the media. Embedded ads are the range of the content they describe.
+   *   The type is written out because the constructor is part of the
+   *   generated externs, which cannot name a private typedef.
    */
-  constructor(video, interstitial, onSkip, sequenceLength, adPosition, isUsingAnotherMediaElement) {}
+  constructor(video, interstitial, onSkip, sequenceLength, adPosition, isUsingAnotherMediaElement, range) {}
 };
 /**
  */
 shaka.ads.InterstitialStaticAd = class extends shaka.ads.AbstractAd {
   /**
-   * @param {shaka.extern.AdInterstitial} interstitial
+   * @param {!Object} interstitial The shaka.ads.Interstitial that describes
+   *   the ad. The constructor is part of the generated externs, which cannot
+   *   name the internal type.
    * @param {number} sequenceLength
    * @param {number} adPosition
    */
@@ -5202,6 +5291,10 @@ shaka.ads.AdManager = class extends shaka.util.FakeEventTarget {
    * @override
    */
   addCustomInterstitial(interstitial) {}
+  /**
+   * @override
+   */
+  addCustomAdBreak(adBreak) {}
   /**
    * @override
    */
@@ -5696,20 +5789,6 @@ shaka.offline.StorageMuxer = class {
  */
 shaka.offline.indexeddb.StorageMechanismOpenTimeout;
 /**
- * @summary A plugin that handles requests for offline content.
- */
-shaka.offline.OfflineScheme = class {
-  /**
-   * @param {string} uri
-   * @param {shaka.extern.Request} request
-   * @param {shaka.net.NetworkingEngine.RequestType} requestType
-   * @param {shaka.extern.ProgressUpdated} progressUpdated Called when a
-   *   progress event happened.
-   * @return {!shaka.extern.IAbortableOperation.<shaka.extern.Response>}
-   */
-  static plugin(uri, request, requestType, progressUpdated) {}
-};
-/**
  * @summary
  * This manages persistent offline data including storage, listing, and deleting
  * stored manifests.  Playback of offline manifests are done through the Player
@@ -5824,6 +5903,77 @@ shaka.offline.Storage = class {
    */
   removeEmeSessions() {}
   /**
+   * Removes any orphaned segments.
+   * Segments are written to the database as they are downloaded, and are
+   * referenced by the stored content shortly after.  If the page is closed or
+   * the app is killed during a download, the segments written in between are
+   * left in the database, taking up space, with no stored content to remove
+   * them with.
+   * This method finds the segments that no stored content references and
+   * removes them.  It should be called on application startup, and does
+   * nothing if there are no orphaned segments.  It returns a Promise that
+   * resolves to the number of segments removed.
+   * It must not be called while content is being stored, in this page or in
+   * any other page of the same origin, since the segments of that download
+   * would be removed.  If a download is in progress in this page or, where the
+   * Web Locks API is available, in another page, the Promise is rejected with
+   * CANNOT_REMOVE_ORPHANS_WHILE_STORING.
+   * The interrupted download itself is still listed, with
+   * <code>isIncomplete</code> set to true, and can be removed with remove(),
+   * which removes the segments it references too.
+   * @return {!Promise<number>}
+   */
+  removeOrphanedSegments() {}
+  /**
+   * Removes any orphaned segments and EME sessions.
+   * This is the same as calling removeOrphanedSegments() and then
+   * removeEmeSessions(), and has the same restrictions.  It should be called on
+   * application startup.  It returns a Promise that resolves to true if all
+   * the orphaned EME sessions were successfully removed, or false if there are
+   * still sessions remaining.
+   * @return {!Promise<boolean>}
+   */
+  removeOrphans() {}
+  /**
+   * Pauses the download of stored content, started with store() or resume()
+   * in this page.
+   * The segments downloaded so far are kept, and the content is listed with
+   * <code>isIncomplete</code> set to true until its download is resumed with
+   * resume().  The operation that was downloading the content resolves with
+   * it, instead of finishing the download.
+   * The URI of the content is the <code>offlineUri</code> given to the
+   * progress callback, which is set once the content has been created in
+   * storage, before its segments are downloaded.  Downloads running in other
+   * pages cannot be paused.
+   * @param {string} contentUri
+   * @return {!Promise}  Resolved once the download has stopped, and what it
+   *   downloaded has been stored.  If the content is not being downloaded in
+   *   this page, it does nothing.
+   */
+  pause(contentUri) {}
+  /**
+   * Resumes the download of incomplete stored content: content paused with
+   * pause(), or content whose page was closed while it was being stored.
+   * The manifest is downloaded again from its original URI, and only the
+   * segments that are not stored yet are downloaded.  The tracks are the ones
+   * chosen when the content was stored, so they must still be in the
+   * manifest.  If they are not, the operation fails with
+   * CANNOT_RESUME_CHANGED_CONTENT.
+   * Content that is being downloaded in this page or, where the Web Locks API
+   * is available, in another page of the same origin, cannot be resumed, and
+   * the operation fails with CANNOT_RESUME_WHILE_STORING.
+   * If the download fails, the content is kept so that it can be resumed
+   * again.  If it is aborted, the content is removed.
+   * @param {string} contentUri
+   * @param {?string=} mimeType
+   *   The mime type of the manifest, as given to store().
+   * @return {!shaka.extern.IAbortableOperation.<shaka.extern.StoredContent>}
+   *   An AbortableOperation that resolves with the stored content once it has
+   *   been downloaded, or once its download has been paused again.  If the
+   *   content is already complete, it resolves with it right away.
+   */
+  resume(contentUri, mimeType) {}
+  /**
    * Lists all the stored content available.
    * @return {!Promise<!Array<shaka.extern.StoredContent>>}  A Promise to an
    *   array of structures representing all stored content.  The "offlineUri"
@@ -5840,6 +5990,20 @@ shaka.offline.Storage = class {
    * @return {!Promise}
    */
   static deleteAll() {}
+};
+/**
+ * @summary A plugin that handles requests for offline content.
+ */
+shaka.offline.OfflineScheme = class {
+  /**
+   * @param {string} uri
+   * @param {shaka.extern.Request} request
+   * @param {shaka.net.NetworkingEngine.RequestType} requestType
+   * @param {shaka.extern.ProgressUpdated} progressUpdated Called when a
+   *   progress event happened.
+   * @return {!shaka.extern.IAbortableOperation.<shaka.extern.Response>}
+   */
+  static plugin(uri, request, requestType, progressUpdated) {}
 };
 /**
  * @summary A one-stop installer for all polyfills.
@@ -6042,6 +6206,26 @@ shaka.polyfill.PiPWebkit = class {
   static install() {}
 };
 /**
+ * @summary A polyfill for Pointer Events on platforms that only have mouse
+ * events, such as old TVs with a pointer remote (webOS 3 and 4), Tizen 3 and
+ * Safari before 13.
+ * It translates the mouse events into pointer events, which are dispatched
+ * before them, and implements pointer capture.  Touch is not emulated: on the
+ * touch screens without Pointer Events (iOS before 13), the mouse events that
+ * follow a tap are reported as a touch pointer.
+ * To keep it small, it leaves out what a mouse cannot report or the UI does
+ * not use: the tilt, twist and tangential pressure fields, and the
+ * gotpointercapture event.  The errors of the pointer capture methods are
+ * Errors with the name of the DOMException that browsers throw.
+ */
+shaka.polyfill.PointerEvents = class {
+  /**
+   * Install the polyfill if needed.
+   * @return {undefined}
+   */
+  static install() {}
+};
+/**
  * @summary A polyfill to provide window.crypto.randomUUID in all browsers.
  */
 shaka.polyfill.RandomUUID = class {
@@ -6174,6 +6358,10 @@ shaka.queue.QueueManager = class extends shaka.util.FakeEventTarget {
    * @override
    */
   playItem(itemIndex) {}
+  /**
+   * @override
+   */
+  cancelAutoPlayNext() {}
   /**
    * @param {string} url
    * @param {boolean=} playOnLoad
@@ -6698,7 +6886,7 @@ shaka.ui.RangeElement = class extends shaka.ui.Element {
   /**
    * Called when user interaction begins.
    * To be overridden by subclasses.
-   * @param {boolean=} fromTouchEvent
+   * @param {boolean=} fromTouchEvent True if a finger drives the bar.
    * @override
    */
   onChangeStart(fromTouchEvent) {}
@@ -6722,12 +6910,13 @@ shaka.ui.RangeElement = class extends shaka.ui.Element {
    */
   changeTo(value) {}
   /**
-   * Ends an in-progress mouse interaction, if there is one, as if the user had
-   * released the button with the bar where it currently is.  A keyboard-based
-   * change started by changeTo() that is still waiting to end is ended too.
+   * Ends an in-progress pointer interaction, if there is one, as if the user
+   * had released the pointer with the bar where it currently is.  A
+   * keyboard-based change started by changeTo() that is still waiting to end
+   * is ended too.
    * This lets other controls, such as the keyboard ones, take over from a drag
-   * that is still in progress.  The pointer stops driving the bar until the
-   * button is pressed again, and the mouseup that ends the drag is ignored.
+   * that is still in progress.  The pointer stops driving the bar until it is
+   * pressed again, and the release that ends the drag is ignored.
    * @override
    */
   endMouseInteraction() {}
@@ -6981,6 +7170,11 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
    */
   canTakeScreenshot() {}
   /**
+   * Saves the current video frame as an image.
+   * When <code>format</code> or <code>imageQuality</code> are not given, the
+   * <code>saveScreenshotFormat</code> and <code>saveScreenshotQuality</code>
+   * UI configurations are used.  The file name always comes from the
+   * <code>saveScreenshotName</code> UI configuration.
    * @param {string=} format
    * @param {number=} imageQuality
    * @return {undefined}
@@ -7742,8 +7936,9 @@ shaka.ui.TextFontColor = class extends shaka.ui.TextColorMenu {
   constructor(parent, controls) {}
 };
 /**
- * Selects the font family of the subtitles.
- * @extends {shaka.ui.TextStyleMenu<string>}
+ * Selects the font style of the subtitles: its font family and font variant.
+ * The options are given by the captionsFontStyles UI config.
+ * @extends {shaka.ui.TextStyleMenu<shaka.extern.UIFontStyle>}
  * @final
  */
 shaka.ui.TextFontFamily = class extends shaka.ui.TextStyleMenu {
@@ -7812,11 +8007,36 @@ shaka.ui.TextStyleGroup = class extends shaka.ui.MenuGroup {
   constructor(parent, controls) {}
 };
 /**
- * Restores the default subtitle style.
+ * Restores the default subtitle style: the style given by the
+ * captionsStyleDefaults configuration, or the default style of the player.
  * @extends {shaka.ui.Element}
  * @final
  */
 shaka.ui.TextStyleResetButton = class extends shaka.ui.Element {
+  /**
+   * @param {!HTMLElement} parent
+   * @param {!shaka.ui.Controls} controls
+   */
+  constructor(parent, controls) {}
+};
+/**
+ * Selects the color of the window behind the subtitles.
+ * @extends {shaka.ui.TextColorMenu}
+ * @final
+ */
+shaka.ui.TextWindowColor = class extends shaka.ui.TextColorMenu {
+  /**
+   * @param {!HTMLElement} parent
+   * @param {!shaka.ui.Controls} controls
+   */
+  constructor(parent, controls) {}
+};
+/**
+ * Selects the opacity of the window behind the subtitles.
+ * @extends {shaka.ui.TextOpacityMenu}
+ * @final
+ */
+shaka.ui.TextWindowOpacity = class extends shaka.ui.TextOpacityMenu {
   /**
    * @param {!HTMLElement} parent
    * @param {!shaka.ui.Controls} controls

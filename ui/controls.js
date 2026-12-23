@@ -21,14 +21,17 @@ goog.require('shaka.ui.Enums');
 goog.require('shaka.ui.Icon');
 goog.require('shaka.ui.HiddenFastForwardButton');
 goog.require('shaka.ui.HiddenRewindButton');
+goog.require('shaka.ui.HoldToSpeedUp');
 goog.require('shaka.ui.Locales');
 goog.require('shaka.ui.Localization');
 goog.require('shaka.ui.MediaSession');
 goog.require('shaka.ui.SeekBar');
 goog.require('shaka.ui.SkipAdButton');
 goog.require('shaka.ui.TextStylePreview');
+goog.require('shaka.ui.UpNext');
 goog.require('shaka.ui.Utils');
 goog.require('shaka.ui.VRManager');
+goog.require('shaka.ui.VRPad');
 goog.require('shaka.util.ArrayUtils');
 goog.require('shaka.util.Dom');
 goog.require('shaka.util.EventManager');
@@ -370,10 +373,26 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
       if (!element || (activeElement &&
           activeElement != this.videoContainer_.ownerDocument.body) ||
           shaka.ui.Controls.canTakeFocus_(element)) {
+        if (element && !this.videoContainer_.contains(activeElement)) {
+          this.leaveKeyboardNavigation_();
+        }
         return;
       }
       this.restoreFocus();
     });
+
+    /**
+     * True while the space key that this player took is held down.
+     * @private {boolean}
+     */
+    this.spaceKeyHeld_ = false;
+
+    /**
+     * True if releasing the space key should pause the presentation, because
+     * it was playing when the key was pressed.
+     * @private {boolean}
+     */
+    this.pauseOnSpaceKeyUp_ = false;
 
     /**
      * This timer is used to regularly update the time and seek range elements
@@ -402,8 +421,7 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
      */
     this.textContainerObserver_ = new MutationObserver((mutations) => {
       const isTextContainer = (node) => node instanceof HTMLElement &&
-          (node.classList.contains('shaka-text-container') ||
-           node.classList.contains('shaka-speech-to-text-container'));
+          node.classList.contains('shaka-text-container');
       const added = mutations.some(
           (mutation) => Array.from(mutation.addedNodes).some(isTextContainer));
       if (added) {
@@ -414,18 +432,69 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
         this.videoContainer_, {childList: true});
 
     /** @private {?number} */
-    this.lastTouchEventTime_ = null;
-
-    /** @private {?number} */
     this.lastContainerTouchEventTime_ = null;
 
     /**
      * Set while a long-press is opening the custom context menu, so that the
-     * touchend which ends that same long-press does not immediately close the
-     * menu.  Reset on every touchstart and consumed by the next touchend.
+     * tap which ends that same long-press does not immediately close the
+     * menu.  Reset on every pointerdown and consumed by the next tap.
      * @private {boolean}
      */
     this.contextMenuOpenedByTouch_ = false;
+
+    /**
+     * The type of the last pointer pressed on the controls, to tell the clicks
+     * of a finger apart.  Cleared by a key press.
+     * @private {string}
+     */
+    this.lastPointerType_ = '';
+
+    /**
+     * Whether the controls were shown when the last pointer was pressed on
+     * them.  The press itself may show them before its click.
+     * @private {boolean}
+     */
+    this.wasOpaqueOnPointerDown_ = false;
+
+    /**
+     * The pointer held down on the video to speed up the playback, or null.
+     * See shaka.ui.HoldToSpeedUp.
+     * @private {?number}
+     */
+    this.holdPointerId_ = null;
+
+    /** @private {string} */
+    this.holdPointerType_ = '';
+
+    /** @private {number} */
+    this.holdStartX_ = 0;
+
+    /** @private {number} */
+    this.holdStartY_ = 0;
+
+    /**
+     * Set when a pointer hold is released after it sped up the playback, so
+     * that its click does not play or pause the presentation.  The click does
+     * not always come (e.g. after a long touch on iOS), so the next press
+     * resets it as well.
+     * @private {boolean}
+     */
+    this.swallowHoldClick_ = false;
+
+    /**
+     * Set when the click of a pointer hold is swallowed, so that a click right
+     * after it does not make a double click with it.
+     * @private {boolean}
+     */
+    this.ignoreHoldDblclick_ = false;
+
+    /**
+     * Set when a finger hold that sped up the playback is released.  Windows
+     * fires the 'contextmenu' of a long-press when the finger is lifted, which
+     * must not open a menu.  The next press or key resets it.
+     * @private {boolean}
+     */
+    this.ignoreHoldContextMenu_ = false;
 
     /** @private {!Array<!shaka.extern.IUIElement>} */
     this.elements_ = [];
@@ -481,6 +550,7 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     this.eventManager_.listen(this.localization_,
         shaka.ui.Localization.LOCALE_UPDATED, () => {
           this.updateChapters_();
+          this.updateAudioOnlyPoster_();
         });
 
     this.eventManager_.listen(this.localization_,
@@ -489,7 +559,21 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
           this.adManager_.setLocale(locale);
           this.videoContainer_.setAttribute('lang', locale);
           this.updateChapters_();
+          this.updateAudioOnlyPoster_();
         });
+
+    this.eventManager_.listenMulti(
+        this.player_,
+        [
+          'loaded',
+          'unloading',
+          'variantchanged',
+          'adaptation',
+          'trackschanged',
+        ], () => {
+          this.updateAudioOnlyPoster_();
+        });
+    this.updateAudioOnlyPoster_();
 
     this.adManager_.setContainers(
         this.getClientSideAdContainer(), this.getServerSideAdContainer());
@@ -575,6 +659,9 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     this.lostFocusTimer_?.stop();
     this.lostFocusTimer_ = null;
 
+    this.holdToSpeedUp_?.release();
+    this.holdToSpeedUp_ = null;
+
     this.timeAndSeekRangeTimer_?.stop();
     this.timeAndSeekRangeTimer_ = null;
 
@@ -599,6 +686,13 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     if (this.spinnerContainer_) {
       this.videoContainer_.removeChild(this.spinnerContainer_);
       this.spinnerContainer_ = null;
+    }
+
+    if (this.audioOnlyPoster_) {
+      this.audioOnlyPosterObserver_.disconnect();
+      this.audioOnlyPosterObserver_ = null;
+      this.audioOnlyPoster_.remove();
+      this.audioOnlyPoster_ = null;
     }
 
     if (this.clientSideAdContainer_) {
@@ -746,22 +840,21 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     for (const element of noPropagationElements) {
       const cb = (event) => event.stopPropagation();
       this.eventManager_.listenMulti(element, ['click', 'dblclick'], cb);
-      if (navigator.maxTouchPoints > 0) {
-        const touchCb = (event) => {
-          if (!this.isOpaque()) {
-            return;
-          }
-          // Stopping the event keeps it from reaching onMouseMove_ on the
-          // video container, which is what restarts the hide timer after a
-          // touchmove stopped it.  Restart it here, or a drag that starts on
-          // a panel while the controls are hidden (for example the swipe
-          // that shows the Android status bar in fullscreen) leaves the
-          // controls on screen until the next tap.
-          this.onMouseMove_(event);
-          event.stopPropagation();
-        };
-        this.eventManager_.listen(element, 'touchend', touchCb);
-      }
+      this.eventManager_.listenMulti(element, ['pointerup', 'pointercancel'],
+          (event) => {
+            if (/** @type {!PointerEvent} */ (event).pointerType != 'touch' ||
+                !this.isOpaque()) {
+              return;
+            }
+            // Stopping the event keeps it from reaching onUserInput_ on the
+            // video container, which is what restarts the hide timer after a
+            // move of the finger stopped it.  Restart it here, or a drag that
+            // starts on a panel while the controls are hidden (for example the
+            // swipe that shows the Android status bar in fullscreen) leaves
+            // the controls on screen until the next tap.
+            this.onUserInput_();
+            event.stopPropagation();
+          });
     }
 
     if (this.mediaSession_) {
@@ -787,6 +880,8 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
       this.localVideo_.controls = false;
     } else {
       this.videoContainer_.removeAttribute('shaka-controls');
+      this.holdPointerId_ = null;
+      this.holdToSpeedUp_?.end();
     }
 
     // The effects of play state changes are inhibited while showing native
@@ -1591,6 +1686,10 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     }
     this.localVideo_.classList.add('shaka-video');
 
+    if (!this.audioOnlyPoster_) {
+      this.addAudioOnlyPoster_();
+    }
+
     this.addScrimContainer_();
 
     if (this.config_.bigButtons.length) {
@@ -1614,6 +1713,12 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     }
 
     this.addControlsButtonPanel_();
+
+    if (this.config_.showUpNext) {
+      goog.asserts.assert(
+          this.controlsContainer_, 'Should have a controlsContainer_!');
+      this.elements_.push(new shaka.ui.UpNext(this.controlsContainer_, this));
+    }
 
     if (this.config_.customContextMenu) {
       this.addContextMenu_();
@@ -1645,25 +1750,87 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     // setEnabledShakaControls:
     this.videoContainer_.setAttribute('shaka-controls', 'true');
 
-    if (navigator.maxTouchPoints > 0) {
+    // Captured, so that a control that stops the propagation of the event
+    // cannot hide it.
+    const hasTouchEvents = 'ontouchstart' in window;
+    this.eventManager_.listen(this.controlsContainer_, 'pointerdown', (e) => {
+      const pointerType = /** @type {!PointerEvent} */ (e).pointerType;
+      this.lastPointerType_ = pointerType;
+      if (pointerType != 'touch' || !hasTouchEvents) {
+        this.wasOpaqueOnPointerDown_ = this.isOpaque();
+      }
+      // A fresh press starts a new gesture; forget any previous long-press
+      // that opened the context menu.
+      this.contextMenuOpenedByTouch_ = false;
+      this.onHoldPointerDown_(/** @type {!PointerEvent} */ (e));
+    }, {capture: true, passive: true});
+    if (hasTouchEvents) {
+      // The touchstart is the first event of a touch everywhere.  With the
+      // PointerEvents polyfill (iOS before 13), the pointer events of a tap
+      // only come after its touchend, when the controls may be showing
+      // already.
       this.eventManager_.listen(this.controlsContainer_, 'touchstart', () => {
-        // A fresh touch starts a new gesture; forget any previous long-press
-        // that opened the context menu.
-        this.contextMenuOpenedByTouch_ = false;
-      });
-      this.eventManager_.listen(this.controlsContainer_, 'contextmenu', () => {
-        // A long-press fires 'contextmenu' while the finger is still down.
-        // Remember it so the touchend that ends the press keeps the menu open
-        // (see onContainerTouch).
-        this.contextMenuOpenedByTouch_ = true;
-      });
-      this.eventManager_.listen(this.controlsContainer_, 'touchend', (e) => {
-        this.onContainerTouch(e);
-      });
+        this.wasOpaqueOnPointerDown_ = this.isOpaque();
+      }, {capture: true, passive: true});
     }
+    this.eventManager_.listen(this.controlsContainer_, 'contextmenu', (e) => {
+      // A long-press fires 'contextmenu' while the finger is still down.
+      // Remember it so the tap that ends the press keeps the menu open (see
+      // onContainerTap_).
+      if (this.lastPointerType_ == 'touch') {
+        this.contextMenuOpenedByTouch_ = true;
+      }
+      if (this.holdPointerId_ != null && this.holdPointerType_ == 'touch') {
+        if (this.config_.customContextMenu) {
+          // The context menu wins over the hold.
+          this.endPointerHold_();
+        } else {
+          // Keep the browser from cancelling the hold with its own long-press
+          // behavior.
+          e.preventDefault();
+        }
+      }
+    });
+
+    // Captured, so that it comes before the context menu opens.
+    this.eventManager_.listen(this.controlsContainer_, 'contextmenu', (e) => {
+      if (this.ignoreHoldContextMenu_) {
+        this.ignoreHoldContextMenu_ = false;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    }, {capture: true});
+
+    // The click that ends a hold that sped up the playback does nothing else.
+    this.eventManager_.listen(this.controlsContainer_, 'click', (e) => {
+      if (this.swallowHoldClick_) {
+        this.swallowHoldClick_ = false;
+        this.ignoreHoldDblclick_ = true;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      } else if (/** @type {!MouseEvent} */ (e).detail <= 1) {
+        this.ignoreHoldDblclick_ = false;
+      }
+    }, {capture: true});
+
+    // A tap on the hidden controls only shows them: it does not press the
+    // control under the finger, even if the controls are already showing
+    // by the time of the click.
+    this.eventManager_.listen(this.controlsContainer_, 'click', (e) => {
+      if (this.lastPointerType_ == 'touch' && !this.wasOpaqueOnPointerDown_ &&
+          this.video_.duration) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.rememberTapOnHiddenControls_();
+      }
+    }, {capture: true});
 
     this.eventManager_.listen(this.controlsContainer_, 'click', () => {
-      this.onContainerClick();
+      if (this.lastPointerType_ == 'touch') {
+        this.onContainerTap_();
+      } else {
+        this.onContainerClick();
+      }
     });
 
     // Tooltips dismissed with Escape show again once the pointer or the focus
@@ -1672,11 +1839,20 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
       this.controlsContainer_.classList.remove('shaka-tooltips-dismissed');
     };
     this.eventManager_.listen(
-        this.controlsContainer_, 'mouseover', showTooltips);
+        this.controlsContainer_, 'pointerover', showTooltips);
     this.eventManager_.listen(
         this.controlsContainer_, 'focusin', showTooltips);
 
     this.eventManager_.listen(this.controlsContainer_, 'dblclick', () => {
+      // A double tap is handled by its taps.  Moving the view of VR content is
+      // not a double click on the video, and neither is a hold followed by a
+      // click.
+      const afterHold = this.ignoreHoldDblclick_;
+      this.ignoreHoldDblclick_ = false;
+      if (afterHold || this.lastPointerType_ == 'touch' ||
+          (this.isPlayingVR() && this.vr_.isDoubleClickFromGesture())) {
+        return;
+      }
       if (this.config_.doubleClickForFullscreen &&
           this.isFullScreenSupported()) {
         this.toggleFullScreen();
@@ -1715,6 +1891,55 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     this.contextMenu_ =
         new shaka.ui.ContextMenu(this.controlsButtonPanel_, this);
     this.elements_.push(this.contextMenu_);
+  }
+
+  /**
+   * Adds the poster shown while only the audio is played, e.g. after falling
+   * back to an audio-only variant at very low bandwidths.  Media elements show
+   * their poster only until the first frame, so it covers the last one.  It
+   * goes right after the video, under the text and the controls.
+   *
+   * @private
+   */
+  addAudioOnlyPoster_() {
+    /** @private {HTMLElement} */
+    this.audioOnlyPoster_ = shaka.util.Dom.createHTMLElement('div');
+    this.audioOnlyPoster_.classList.add('shaka-audio-only-poster');
+    shaka.ui.Utils.setDisplay(this.audioOnlyPoster_, false);
+
+    if (this.localVideo_.parentElement == this.videoContainer_) {
+      this.videoContainer_.insertBefore(
+          this.audioOnlyPoster_, this.localVideo_.nextSibling);
+    } else {
+      this.videoContainer_.prepend(this.audioOnlyPoster_);
+    }
+
+    // Follow the poster of the video, which can change at any time.
+    /** @private {MutationObserver} */
+    this.audioOnlyPosterObserver_ =
+        new MutationObserver(() => this.updateAudioOnlyPoster_());
+    this.audioOnlyPosterObserver_.observe(this.localVideo_, {
+      attributes: true,
+      attributeFilter: ['poster'],
+    });
+  }
+
+  /** @private */
+  updateAudioOnlyPoster_() {
+    if (!this.audioOnlyPoster_) {
+      return;
+    }
+    // Without any video, the media element shows its poster by itself.
+    const show = !this.ad_ && !this.castProxy_.isCasting() &&
+        !!this.player_ && this.player_.isPlayingAudioOnly() &&
+        !this.player_.isAudioOnly();
+    if (show) {
+      const video = /** @type {HTMLVideoElement} */ (this.localVideo_);
+      const poster = video.poster || '';
+      this.audioOnlyPoster_.style.backgroundImage =
+          poster ? `url(${JSON.stringify(poster)})` : '';
+    }
+    shaka.ui.Utils.setDisplay(this.audioOnlyPoster_, show);
   }
 
   /** @private */
@@ -1839,6 +2064,11 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
         shaka.log.alwaysWarn(
             'Unrecognized top control panel element requested:', name);
       }
+    }
+
+    // It goes below the top controls, which can take their whole width.
+    if (this.config_.enableVrPad) {
+      this.elements_.push(new shaka.ui.VRPad(this.topControls_, this));
     }
 
     /** @private {!HTMLElement} */
@@ -1986,23 +2216,54 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
       this.onPlayStateChange_();
     });
 
-    this.eventManager_.listen(this.videoContainer_, 'mousemove', (e) => {
-      this.onMouseMove_(e);
+    /** @private {shaka.ui.HoldToSpeedUp} */
+    this.holdToSpeedUp_ = new shaka.ui.HoldToSpeedUp(this);
+
+    // The pointer of a hold may be moved or released anywhere.  Captured, so
+    // that the hold is over before the listeners below see the event.
+    this.eventManager_.listen(window, 'pointermove', (e) => {
+      this.onHoldPointerMove_(/** @type {!PointerEvent} */ (e));
+    }, {capture: true, passive: true});
+    this.eventManager_.listenMulti(window, ['pointerup', 'pointercancel'],
+        (e) => {
+          if (/** @type {!PointerEvent} */ (e).pointerId ==
+              this.holdPointerId_) {
+            this.endPointerHold_();
+          }
+        }, {capture: true, passive: true});
+
+    this.eventManager_.listen(this.videoContainer_, 'pointermove', (e) => {
+      const event = /** @type {!PointerEvent} */ (e);
+      const isTouch = event.pointerType == 'touch';
+      // A finger held still to speed up the playback does not show the
+      // controls, even if it shakes a little.
+      if (isTouch && event.pointerId == this.holdPointerId_) {
+        return;
+      }
+      this.onUserInput_(
+          /* mouseMoved= */ !isTouch, /* fingerMoving= */ isTouch);
     });
 
-    if (navigator.maxTouchPoints > 0) {
-      this.eventManager_.listenMulti(
-          this.videoContainer_, ['touchmove', 'touchend'], (e) => {
-            this.onMouseMove_(e);
-          }, {passive: true});
-    }
+    // The end of a touch.  The browser cancels the pointer of a finger that
+    // pans or zooms the page.  A finger that sped up the playback does not
+    // show the controls.
+    this.eventManager_.listenMulti(
+        this.videoContainer_, ['pointerup', 'pointercancel'], (e) => {
+          if (/** @type {!PointerEvent} */ (e).pointerType == 'touch' &&
+              !this.swallowHoldClick_) {
+            this.onUserInput_();
+          }
+        });
 
-    this.eventManager_.listen(this.videoContainer_, 'mouseleave', () => {
-      this.onMouseLeave_();
+    this.eventManager_.listen(this.videoContainer_, 'pointerleave', (e) => {
+      // A finger leaves when it is lifted.
+      if (/** @type {!PointerEvent} */ (e).pointerType != 'touch') {
+        this.onMouseLeave_();
+      }
     });
 
-    this.eventManager_.listen(this.videoContainer_, 'wheel', (e) => {
-      this.onMouseMove_(e);
+    this.eventManager_.listen(this.videoContainer_, 'wheel', () => {
+      this.onUserInput_();
     }, {passive: true});
 
     this.eventManager_.listen(this.castProxy_, 'caststatuschanged', () => {
@@ -2013,13 +2274,13 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
       this.dispatchEvent(new shaka.util.FakeEvent('vrstatuschanged'));
     });
 
-    // Tab is not the only way to move the focus with the keyboard: TV remotes
-    // and spatial navigation use the arrow keys, and the UI itself moves the
-    // focus in response to keys, e.g. when a menu opens or closes.  Whenever
-    // a control gets the focus because of a key, show the focus ring and keep
-    // the controls visible.  :focus-visible is not used for this: it is not
-    // supported everywhere (e.g. Tizen 3), and a focus() call matches it when
-    // the user has not clicked yet.
+    // Whenever a control gets the focus because of a key, show the focus ring
+    // and keep the controls visible: Tab, the arrow keys of TV remotes and
+    // spatial navigation, or the UI or the app moving the focus in response
+    // to a key, e.g. when a menu opens or closes.  A key that leaves the focus
+    // outside the player does not show them.  :focus-visible is not used for
+    // this: it is not supported everywhere (e.g. Tizen 3), and a focus() call
+    // matches it when the user has not clicked yet.
     this.eventManager_.listen(this.controlsContainer_, 'focusin', () => {
       if (this.lastInputWasKeyboard_ &&
           !this.controlsContainer_.classList.contains(
@@ -2033,11 +2294,13 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     // cannot hide it.
     this.eventManager_.listen(window, 'keydown', () => {
       this.lastInputWasKeyboard_ = true;
+      this.lastPointerType_ = '';
+      this.ignoreHoldContextMenu_ = false;
     }, {capture: true, passive: true});
     const onPointerInput = () => {
       this.lastInputWasKeyboard_ = false;
     };
-    this.eventManager_.listen(window, 'mousedown', onPointerInput,
+    this.eventManager_.listen(window, 'pointerdown', onPointerInput,
         {capture: true, passive: true});
     this.eventManager_.listen(window, 'touchstart', onPointerInput,
         {capture: true, passive: true});
@@ -2046,10 +2309,23 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     // the body, and the keyboard controls go with it.  See restoreFocus().
     this.eventManager_.listen(this.videoContainer_, 'focusout', (e) => {
       const event = /** @type {!FocusEvent} */ (e);
-      if (!event.relatedTarget && event.target != this.videoContainer_) {
+      const relatedTarget = /** @type {Node} */ (event.relatedTarget);
+      if (relatedTarget) {
+        // The keyboard moved the focus out of the player, so the controls no
+        // longer have to stay shown for it.
+        if (!this.videoContainer_.contains(relatedTarget)) {
+          this.leaveKeyboardNavigation_();
+        }
+      } else if (event.target != this.videoContainer_) {
         this.lostFocusElement_ = /** @type {Element} */ (event.target);
         this.lostFocusTimer_.tickAfter(/* seconds= */ 0);
       }
+    });
+
+    // Registered before the keyboard playback controls, which skip the keys
+    // that the menus use.
+    this.eventManager_.listen(this.videoContainer_, 'keydown', (e) => {
+      this.onMenuKeyDown_(/** @type {!KeyboardEvent} */(e));
     });
 
     this.listenForControlsKeyEvents_(this.videoContainer_,
@@ -2065,6 +2341,7 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
           this.ad_ = this.adManager_.getCurrentAd();
           this.showAdUI();
           this.onBufferingStateChange_();
+          this.updateAudioOnlyPoster_();
         });
 
     this.eventManager_.listen(
@@ -2072,6 +2349,7 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
           this.ad_ = null;
           this.hideAdUI();
           this.onBufferingStateChange_();
+          this.updateAudioOnlyPoster_();
         });
 
     if (screen.orientation) {
@@ -2108,34 +2386,22 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
 
 
   /**
+   * Shows the controls and the cursor for some user input, and hides them
+   * after some time without any.
    * Hiding the cursor when the mouse stops moving seems to be the only
    * decent UX in fullscreen mode.  Since we can't use pure CSS for that,
    * we use events both in and out of fullscreen mode.
-   * Showing the control bar when a key is pressed, and hiding it after some
-   * time.
-   * @param {!Event} event
+   *
+   * @param {boolean=} mouseMoved True if a mouse or a pen moved.
+   * @param {boolean=} fingerMoving True if a finger is moving: the controls
+   *   stay shown until it is lifted.
    * @private
    */
-  onMouseMove_(event) {
+  onUserInput_(mouseMoved = false, fingerMoving = false) {
     // Disable blue outline for focused elements for mouse navigation.
-    if (event.type == 'mousemove') {
+    if (mouseMoved) {
       this.controlsContainer_.classList.remove('shaka-keyboard-navigation');
       this.computeOpacity();
-    }
-    if (event.type == 'touchstart' || event.type == 'touchmove' ||
-        event.type == 'touchend' || event.type == 'keyup') {
-      this.lastTouchEventTime_ = Date.now();
-    } else if (this.lastTouchEventTime_ + 1000 < Date.now()) {
-      // It has been a while since the last touch event, this is probably a real
-      // mouse moving, so treat it like a mouse.
-      this.lastTouchEventTime_ = null;
-    }
-
-    // When there is a touch, we can get a 'mousemove' event after touch events.
-    // This should be treated as part of the touch, which has already been
-    // handled.
-    if (this.lastTouchEventTime_ && event.type == 'mousemove') {
-      return;
     }
 
     // Use the cursor specified in the CSS file.
@@ -2160,25 +2426,15 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     // Only applies while the cursor is over the video container.
     this.mouseStillTimer_.stop();
 
-    // Only start a timeout on 'touchend' or for 'mousemove' with no touch
-    // events.
-    if (event.type == 'touchend' ||
-        event.type == 'wheel' ||
-        event.type == 'keyup'|| !this.lastTouchEventTime_) {
+    if (!fingerMoving) {
       this.mouseStillTimer_.tickAfter(/* seconds= */ 3);
     }
   }
 
   /** @private */
   onMouseLeave_() {
-    // We sometimes get 'mouseout' events with touches.  Since we can never
-    // leave the video element when touching, ignore.
-    if (this.lastTouchEventTime_) {
-      return;
-    }
-
     // Stop the timer and invoke the callback now to hide the controls.  If we
-    // don't, the opacity style we set in onMouseMove_ will continue to override
+    // don't, the opacity style we set in onUserInput_ will continue to override
     // the opacity in CSS and force the controls to stay visible.
     this.mouseStillTimer_.tickNow();
   }
@@ -2225,34 +2481,34 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
    * @private
    */
   computeShakaTextContainerSize_(animate = true) {
-    const elements = [];
-    const shakaTextContainer = this.videoContainer_.getElementsByClassName(
+    const element = this.videoContainer_.getElementsByClassName(
         'shaka-text-container')[0];
-    const shakaSpeechToTextContainer =
-        this.videoContainer_.getElementsByClassName(
-            'shaka-speech-to-text-container')[0];
-    if (shakaTextContainer) {
-      elements.push(shakaTextContainer);
+    if (!element) {
+      return;
     }
-    if (shakaSpeechToTextContainer) {
-      elements.push(shakaSpeechToTextContainer);
+    const bottom = this.isOpaque() ? this.bottomControls_.clientHeight : 0;
+    if (animate) {
+      element.style.bottom = bottom + 'px';
+    } else {
+      element.style.transition = 'none';
+      element.style.bottom = bottom + 'px';
+      // Apply the position before the transition comes back.
+      element.getBoundingClientRect();
+      element.style.transition = '';
     }
-    if (elements.length) {
-      let bottom = '0px';
-      if (this.isOpaque()) {
-        bottom = this.bottomControls_.clientHeight + 'px';
-      }
-      for (const element of elements) {
-        if (animate) {
-          element.style.bottom = bottom;
-        } else {
-          element.style.transition = 'none';
-          element.style.bottom = bottom;
-          // Apply the position before the transition comes back.
-          element.getBoundingClientRect();
-          element.style.transition = '';
-        }
-      }
+  }
+
+  /**
+   * Hides the focus ring, and lets the controls hide again, once the focus
+   * has left the player.
+   *
+   * @private
+   */
+  leaveKeyboardNavigation_() {
+    if (this.controlsContainer_.classList.contains(
+        'shaka-keyboard-navigation')) {
+      this.controlsContainer_.classList.remove('shaka-keyboard-navigation');
+      this.computeOpacity();
     }
   }
 
@@ -2299,48 +2555,60 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
    * interfering with future operations
    */
   resetLastTouchEventTime() {
-    this.lastTouchEventTime_ = null;
     this.lastContainerTouchEventTime_ = null;
   }
 
   /**
-   * @param {!Event} event
+   * Remembers a tap that showed the hidden controls, so that another tap
+   * right after it makes a double tap.
+   *
+   * @private
    */
-  onContainerTouch(event) {
+  rememberTapOnHiddenControls_() {
+    if (this.isPlayingVR() && this.vr_.isClickFromGesture()) {
+      // The finger moved the view of VR content, so it did not tap the video,
+      // and the next tap does not make a double tap with it.
+      this.resetLastTouchEventTime();
+      return;
+    }
+    const hadTap = this.lastContainerTouchEventTime_ != null;
+    this.resetLastTouchEventTime();
+    if (!hadTap) {
+      this.lastContainerTouchEventTime_ = Date.now();
+    }
+  }
+
+  /**
+   * Manages a tap on the shown controls.  A drag of the finger is not a tap:
+   * it has no click.
+   *
+   * @private
+   */
+  onContainerTap_() {
     if (!this.video_.duration) {
-      // Can't play yet.  Ignore.
+      // Can't play yet, so this is a plain click.
+      this.onContainerClick();
+      return;
+    }
+
+    if (this.isPlayingVR() && this.vr_.isClickFromGesture()) {
+      // The finger stopped the view of VR content, so it did not tap the
+      // video, and the next tap does not make a double tap with it.
+      this.resetLastTouchEventTime();
       return;
     }
 
     if (this.contextMenuOpenedByTouch_ && this.anyContextMenusAreOpen()) {
-      // This touchend ends the long-press that just opened the context menu.
-      // Keep the menu open (matching desktop right-click behavior); a
-      // subsequent tap will close it through the normal path below.
+      // This tap ends the long-press that just opened the context menu.  Keep
+      // the menu open (matching desktop right-click behavior); a subsequent
+      // tap will close it through the normal path below.
       this.contextMenuOpenedByTouch_ = false;
-      if (event.cancelable) {
-        event.preventDefault();
-      }
       return;
     }
 
-    const hasLastContainerTouchEventTime =
-        this.lastContainerTouchEventTime_ != null;
-
-    if (this.isOpaque()) {
-      // The controls are showing.
-      this.onContainerClick(/* fromTouchEvent= */ true);
-    } else {
-      // The controls are hidden, so show them.
-      this.onMouseMove_(event);
-      this.resetLastTouchEventTime();
-    }
-    // Stop this event from becoming a click event.
-    if (event.cancelable) {
-      event.preventDefault();
-    }
-    if (!hasLastContainerTouchEventTime ||
-        this.lastContainerTouchEventTime_ != null) {
-      this.lastTouchEventTime_ = Date.now();
+    const hadTap = this.lastContainerTouchEventTime_ != null;
+    this.onContainerClick(/* fromTouchEvent= */ true);
+    if (!hadTap || this.lastContainerTouchEventTime_ != null) {
       this.lastContainerTouchEventTime_ = Date.now();
     }
   }
@@ -2350,7 +2618,10 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
    * @param {boolean=} fromTouchEvent
    */
   onContainerClick(fromTouchEvent = false) {
-    if (!this.enabled_ || this.isPlayingVR()) {
+    // The click that ends a drag of the view of VR content is not a click on
+    // the video.
+    if (!this.enabled_ ||
+        (this.isPlayingVR() && this.vr_.isClickFromGesture())) {
       return;
     }
 
@@ -2402,6 +2673,7 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
         this.dispatchVisibilityEvent_();
       }
     }
+    this.updateAudioOnlyPoster_();
   }
 
   /** @private */
@@ -2433,7 +2705,8 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
    * @private
    */
   onControlsKeyDown_(event) {
-    if (event.ctrlKey || event.metaKey) {
+    // A menu with the focus already used the key.  See onMenuKeyDown_().
+    if (event.defaultPrevented) {
       return;
     }
 
@@ -2481,64 +2754,59 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
 
     // Show the control panel if it is on focus or any button is pressed.
     if (isControlsFocused) {
-      this.onMouseMove_(event);
+      this.onUserInput_();
     }
 
-    const keyboardSeekDistance = this.config_.keyboardSeekDistance;
-    const keyboardLargeSeekDistance = this.config_.keyboardLargeSeekDistance;
+    const shortcut = this.getShortcut_(event);
+    if (shortcut && shortcut.startsWith('vr_')) {
+      this.onVrKeyDown_(event, shortcut);
+      return;
+    }
 
-    switch (event.key.toLowerCase()) {
-      case this.config_.shortcuts.small_rewind.toLowerCase():
-        // Move the seek time backward for a few sec, unless another slider is
-        // focused.  That one will be adjusted automatically instead.
-        if (this.seekBar_ && keyboardSeekDistance > 0 && !isOtherRange) {
-          event.preventDefault();
-          this.updateTimeAndSeekRange_();
-          this.seek_(this.getDisplayTime() - keyboardSeekDistance);
-        }
-        break;
-      case this.config_.shortcuts.small_fast_forward.toLowerCase():
-        // Move the seek time forward for a few sec, unless another slider is
-        // focused.  That one will be adjusted automatically instead.
-        if (this.seekBar_ && keyboardSeekDistance > 0 && !isOtherRange) {
-          event.preventDefault();
-          this.updateTimeAndSeekRange_();
-          this.seek_(this.getDisplayTime() + keyboardSeekDistance);
-        }
-        break;
-      case this.config_.shortcuts.large_rewind.toLowerCase():
-        // PageDown is like ArrowLeft, but has a larger jump distance, and does
-        // nothing to volume.
-        if (this.seekBar_ && keyboardLargeSeekDistance > 0) {
-          event.preventDefault();
-          this.updateTimeAndSeekRange_();
-          this.seek_(this.getDisplayTime() - keyboardLargeSeekDistance);
-        }
-        break;
-      case this.config_.shortcuts.large_fast_forward.toLowerCase():
-        // PageDown is like ArrowRight, but has a larger jump distance, and does
-        // nothing to volume.
-        if (this.seekBar_ && keyboardLargeSeekDistance > 0) {
-          event.preventDefault();
-          this.updateTimeAndSeekRange_();
-          this.seek_(this.getDisplayTime() + keyboardLargeSeekDistance);
-        }
-        break;
+    // Keep the browser and system shortcuts, such as Ctrl+1 to switch tabs.
+    if (!shortcut && (event.ctrlKey || event.metaKey)) {
+      return;
+    }
+
+    // The distance and the direction of each seek.  A distance of 0 or less
+    // turns the shortcut off.
+    /** @type {!Object<string, !Array<number>>} */
+    const seeks = {
+      'small_rewind': [this.config_.keyboardSeekDistance, -1],
+      'small_fast_forward': [this.config_.keyboardSeekDistance, 1],
+      'seek_backward': [this.config_.seekButtonDistance, -1],
+      'seek_forward': [this.config_.seekButtonDistance, 1],
+      'large_rewind': [this.config_.keyboardLargeSeekDistance, -1],
+      'large_fast_forward': [this.config_.keyboardLargeSeekDistance, 1],
+    };
+    const seek = shortcut && seeks[shortcut];
+    if (seek) {
+      // Another focused slider, such as the volume bar, uses the arrow keys
+      // itself.
+      if (this.seekBar_ && seek[0] > 0 &&
+          !(isOtherRange && shortcut.startsWith('small_'))) {
+        event.preventDefault();
+        this.seekIncrement(seek[0] * seek[1]);
+      }
+      return;
+    }
+
+    switch (shortcut) {
       // Jump to the beginning of the video's seek range.
-      case this.config_.shortcuts.home.toLowerCase():
+      case 'home':
         if (this.seekBar_) {
           event.preventDefault();
           this.seek_(this.player_.seekRange().start);
         }
         break;
       // Jump to the end of the video's seek range.
-      case this.config_.shortcuts.end.toLowerCase():
+      case 'end':
         if (this.seekBar_) {
           event.preventDefault();
           this.seek_(this.player_.seekRange().end);
         }
         break;
-      case this.config_.shortcuts.captions.toLowerCase(): {
+      case 'captions': {
         if (!this.lastSelectedTextTrack_) {
           break;
         }
@@ -2551,89 +2819,273 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
         }
         break;
       }
-      case this.config_.shortcuts.fullscreen.toLowerCase():
+      case 'fullscreen':
         if (this.isFullScreenSupported()) {
           this.toggleFullScreen();
         }
         break;
-      case this.config_.shortcuts.mute.toLowerCase():
+      case 'mute':
         if (this.ad_ && this.ad_.isLinear()) {
           this.ad_.setMuted(!this.ad_.isMuted());
         } else {
           this.localVideo_.muted = !this.localVideo_.muted;
         }
         break;
-      case this.config_.shortcuts.picture_in_picture.toLowerCase():
+      case 'picture_in_picture':
         if (this.isPiPAllowed()) {
           this.togglePiP();
         }
         break;
-      case this.config_.shortcuts.increase_video_speed.toLowerCase(): {
-        const index =
-            this.config_.playbackRates.indexOf(this.player_.getPlaybackRate());
-        if (index > -1 && (index + 1) < this.config_.playbackRates.length) {
-          this.player_.trickPlay(this.config_.playbackRates[index + 1],
-              /* useTrickPlayTrack= */ false);
+      case 'increase_video_speed':
+      case 'decrease_video_speed': {
+        const rates = this.config_.playbackRates;
+        const index = rates.indexOf(this.player_.getPlaybackRate());
+        const rate = rates[
+            index + (shortcut == 'increase_video_speed' ? 1 : -1)];
+        if (index > -1 && rate != null) {
+          this.player_.trickPlay(rate, /* useTrickPlayTrack= */ false);
         }
         break;
       }
-      case this.config_.shortcuts.decrease_video_speed.toLowerCase(): {
-        const index =
-            this.config_.playbackRates.indexOf(this.player_.getPlaybackRate());
-        if (index > -1 && (index - 1) >= 0) {
-          this.player_.trickPlay(this.config_.playbackRates[index - 1],
-              /* useTrickPlayTrack= */ false);
-        }
+      case 'play':
+        this.onPlayKeyDown_(event, isControlsFocused && !isSeekBar);
         break;
-      }
-      case ' ':
-      // older browsers might return spacebar instead of a space character
-      case 'spacebar':
-      case this.config_.shortcuts.play.toLowerCase(): {
-        // A focused control handles the space key itself, except for the seek
-        // bar, which does nothing with it.
-        const key = event.key.toLowerCase();
-        const isSpace = key == ' ' || key == 'spacebar';
-        if (!isSpace || isSeekBar || !isControlsFocused) {
-          event.preventDefault();
-          this.playPausePresentation();
-        }
-        break;
-      }
-      case this.config_.shortcuts.take_screenshot.toLowerCase():
+      case 'take_screenshot':
         this.takeScreenshot();
         break;
-      case this.config_.shortcuts.last_frame.toLowerCase():
+      case 'last_frame':
         // Return to previous frame
         this.frameByFrame_(-1);
         break;
-      case this.config_.shortcuts.next_frame.toLowerCase():
+      case 'next_frame':
         // Advance to next frame
         this.frameByFrame_(1);
         break;
-      case '0':
-      case '1':
-      case '2':
-      case '3':
-      case '4':
-      case '5':
-      case '6':
-      case '7':
-      case '8':
-      case '9': {
-        // Jump to percentage in the video
-        if (!this.ad_) {
-          const seekRange = this.player_.seekRange();
-          const length = seekRange.end - seekRange.start;
-          if (length > 0) {
-            event.preventDefault();
-            const percentage = parseInt(event.key, 10) / 10;
-            this.seek_(seekRange.start + (length * percentage));
-          }
+      case 'previous_video':
+      case 'next_video': {
+        const index = this.queueManager_.getCurrentItemIndex();
+        const target = index + (shortcut == 'next_video' ? 1 : -1);
+        if (index >= 0 && target >= 0 &&
+            target < this.queueManager_.getItems().length) {
+          event.preventDefault();
+          this.queueManager_.playItem(target);
+        }
+        break;
+      }
+      case 'previous_chapter':
+      case 'next_chapter': {
+        if (!this.seekBar_ || this.ad_) {
+          break;
+        }
+        this.updateTimeAndSeekRange_();
+        const start = this.getChapterStart_(shortcut == 'next_chapter');
+        if (start != null) {
+          event.preventDefault();
+          this.seek_(start);
+        }
+        break;
+      }
+      case 'increase_captions_size':
+      case 'decrease_captions_size': {
+        // The style can be changed before the text is shown, as in the menus.
+        if (!this.config_.captionsStyles ||
+            !this.player_.getTextTracks().length) {
+          break;
+        }
+        const increase = shortcut == 'increase_captions_size';
+        const current =
+            this.player_.getConfiguration().textDisplayer.fontScaleFactor;
+        // The current size may be one that the list does not have.  The
+        // nearest size in the direction of the change comes first.
+        const size = this.config_.captionsFontScaleFactors
+            .filter((size) => increase ? size > current : size < current)
+            .sort((a, b) => increase ? a - b : b - a)[0];
+        if (size) {
+          event.preventDefault();
+          this.player_.configure('textDisplayer.fontScaleFactor', size);
         }
         break;
       }
     }
+
+    if (shortcut) {
+      return;
+    }
+
+    const key = event.key.toLowerCase();
+    // older browsers might return spacebar instead of a space character
+    if (key == ' ' || key == 'spacebar') {
+      this.onPlayKeyDown_(event, isControlsFocused && !isSeekBar);
+    } else if (/^[0-9]$/.test(key) && !this.ad_) {
+      // Jump to percentage in the video
+      const seekRange = this.player_.seekRange();
+      const length = seekRange.end - seekRange.start;
+      if (length > 0) {
+        event.preventDefault();
+        this.seek_(seekRange.start + length * Number(key) / 10);
+      }
+    }
+  }
+
+  /**
+   * Plays or pauses with the keyboard.
+   *
+   * @param {!KeyboardEvent} event
+   * @param {boolean} isButtonFocused Whether a control that handles the space
+   *   key itself has the focus.  The seek bar does nothing with it.
+   * @private
+   */
+  onPlayKeyDown_(event, isButtonFocused) {
+    const key = event.key.toLowerCase();
+    const isSpace = key == ' ' || key == 'spacebar';
+    if (isButtonFocused && isSpace) {
+      return;
+    }
+    event.preventDefault();
+    if (!isSpace) {
+      this.playPausePresentation();
+    } else if (!event.repeat) {
+      // A held key repeats; the first press is the one that counts.
+      this.onSpaceKeyDown_();
+    }
+  }
+
+  /**
+   * Finds the shortcut of a key press.
+   *
+   * @param {!KeyboardEvent} event
+   * @return {?string} The name of the shortcut in the configuration.
+   * @private
+   */
+  getShortcut_(event) {
+    const key = event.key.toLowerCase();
+    const isPlayingVR = this.isPlayingVR();
+    // The numeric keypad zooms the VR view, so that the other plus and minus
+    // keys still change the size of the subtitles.
+    // KeyboardEvent.DOM_KEY_LOCATION_NUMPAD, which Closure does not inline.
+    const isNumpad = event.location == 3;
+    if (isPlayingVR && isNumpad) {
+      if (key == '+') {
+        return 'vr_zoom_in';
+      } else if (key == '-') {
+        return 'vr_zoom_out';
+      }
+    }
+    // Windows reports AltGr as both Ctrl and Alt.
+    const isAltGraph = !!event.getModifierState &&
+        event.getModifierState('AltGraph');
+    // Some keyboard layouts type characters, such as '[', with Alt.
+    const isCharacter = key.length == 1;
+    const ctrl = event.ctrlKey && !isAltGraph;
+    const alt = event.altKey && !isAltGraph && !isCharacter;
+    const shortcuts = this.config_.shortcuts;
+    let exact = null;
+    let withoutShift = null;
+    for (const name of Object.keys(shortcuts)) {
+      const isVR = name.startsWith('vr_');
+      const parsed = shaka.ui.Controls.parseShortcut_(shortcuts[name]);
+      if ((isVR && !isPlayingVR) || parsed.key != key || parsed.ctrl != ctrl ||
+          parsed.alt != alt || parsed.meta != event.metaKey) {
+        continue;
+      }
+      // The VR keys come first while they are in use.
+      if (parsed.shift == event.shiftKey) {
+        if (isVR) {
+          return name;
+        }
+        exact = exact || name;
+      } else if (!parsed.shift) {
+        // Shift may be needed to type the key itself, such as '>'.
+        withoutShift = isVR ? name : withoutShift || name;
+      }
+    }
+    return exact || withoutShift;
+  }
+
+  /**
+   * Splits a shortcut, such as 'Shift+N', into its modifiers and its key.
+   *
+   * @param {string} shortcut
+   * @return {{key: string, ctrl: boolean, alt: boolean, shift: boolean,
+   *           meta: boolean}}
+   * @private
+   */
+  static parseShortcut_(shortcut) {
+    const parts = shortcut.toLowerCase().split('+');
+    let key = parts.pop();
+    // The key itself may be a plus sign, as in '+' or 'Shift++'.
+    if (key == '' && parts.length) {
+      parts.pop();
+      key = '+';
+    }
+    const has = (name) => parts.includes(name);
+    // Apple keyboards name Alt and Meta Option and Command.
+    return {
+      key,
+      ctrl: has('ctrl') || has('control'),
+      alt: has('alt') || has('option'),
+      shift: has('shift'),
+      meta: has('meta') || has('cmd') || has('command'),
+    };
+  }
+
+  /**
+   * Finds the start of the chapter before or after the current one.
+   *
+   * @param {boolean} next
+   * @return {?number}
+   * @private
+   */
+  getChapterStart_(next) {
+    const starts = this.getChapters().map((chapter) => chapter.startTime)
+        .sort((a, b) => a - b);
+    if (!starts.length) {
+      return null;
+    }
+    // A seek may land a little before the start of a chapter.
+    const time = this.getDisplayTime() + 0.25;
+    let current = -1;
+    while (current + 1 < starts.length && starts[current + 1] <= time) {
+      current++;
+    }
+    if (next) {
+      return current + 1 < starts.length ? starts[current + 1] : null;
+    }
+    if (current < 0) {
+      return null;
+    }
+    // The first chapter has none before it, so go back to its start.
+    return starts[Math.max(current - 1, 0)];
+  }
+
+  /**
+   * Turns and zooms the view of VR content with the keyboard.
+   *
+   * @param {!KeyboardEvent} event
+   * @param {string} shortcut
+   * @private
+   */
+  onVrKeyDown_(event, shortcut) {
+    /** @type {!Object<string, !Array<number>>} */
+    const directions = {
+      'vr_look_left': [-1, 0],
+      'vr_look_right': [1, 0],
+      'vr_look_up': [0, 1],
+      'vr_look_down': [0, -1],
+    };
+    const direction = directions[shortcut];
+    if (direction) {
+      // The view keeps turning until the key is released, so the repeated
+      // events of a held key change nothing.
+      if (!event.repeat) {
+        this.vr_.startLooking(event.key, direction[0], direction[1]);
+      }
+    } else if (shortcut == 'vr_zoom_in') {
+      this.vr_.zoomStep(1);
+    } else if (shortcut == 'vr_zoom_out') {
+      this.vr_.zoomStep(-1);
+    }
+    event.preventDefault();
   }
 
   /**
@@ -2644,6 +3096,135 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
   onControlsKeyUp_(event) {
     // When the key is released, remove it from the pressed keys set.
     this.pressedKeys_.delete(event.key);
+
+    const key = event.key.toLowerCase();
+    if (this.spaceKeyHeld_ && (key == ' ' || key == 'spacebar')) {
+      event.preventDefault();
+      this.spaceKeyHeld_ = false;
+      // A pause, or anything else that ended the hold meanwhile, means the
+      // release must not toggle the playback.
+      const holding = this.holdToSpeedUp_.isHolding();
+      const spedUp = this.holdToSpeedUp_.end();
+      if (holding && !spedUp && this.pauseOnSpaceKeyUp_ &&
+          !this.presentationIsPaused()) {
+        this.playPausePresentation();
+      }
+    }
+  }
+
+  /**
+   * Plays or pauses the presentation for the space key, which can also be held
+   * down to speed up the playback.  See shaka.ui.HoldToSpeedUp.
+   * @private
+   */
+  onSpaceKeyDown_() {
+    this.spaceKeyHeld_ = false;
+    if (!this.enabled_ || !this.holdToSpeedUp_.isEnabled()) {
+      this.playPausePresentation();
+      return;
+    }
+
+    // If the presentation is playing, a short press pauses it when the key is
+    // released, so that holding the key does not pause it first.  Otherwise,
+    // play right away; if the key is held, the playback speeds up once it has
+    // started, and is paused again when the key is released.
+    const wasPaused = this.presentationIsPaused();
+    this.pauseOnSpaceKeyUp_ = this.holdToSpeedUp_.canSpeedUp();
+    if (!this.pauseOnSpaceKeyUp_) {
+      this.playPausePresentation();
+    }
+    this.spaceKeyHeld_ = true;
+    this.holdPointerId_ = null;
+    this.holdToSpeedUp_.begin(wasPaused);
+  }
+
+  /**
+   * Starts a hold to speed up the playback when a pointer is pressed on the
+   * video.  See shaka.ui.HoldToSpeedUp.
+   *
+   * @param {!PointerEvent} event
+   * @private
+   */
+  onHoldPointerDown_(event) {
+    if (!event.isPrimary) {
+      // Another finger, e.g. to pinch.  The browser does not cancel the first
+      // one (iOS), so end the hold now.
+      this.endPointerHold_();
+      return;
+    }
+    this.endPointerHold_();
+    this.swallowHoldClick_ = false;
+    this.ignoreHoldContextMenu_ = false;
+
+    const target = /** @type {!Element} */ (event.target);
+    if (!this.enabled_ || !this.holdToSpeedUp_.isEnabled() ||
+        !this.video_.duration ||
+        (event.pointerType != 'touch' && event.button != 0) ||
+        target.closest('button, input, .shaka-no-propagation') ||
+        this.anySettingsMenusAreOpen() || this.anyContextMenusAreOpen()) {
+      return;
+    }
+
+    this.holdPointerId_ = event.pointerId;
+    this.holdPointerType_ = event.pointerType;
+    this.holdStartX_ = event.clientX;
+    this.holdStartY_ = event.clientY;
+    this.spaceKeyHeld_ = false;
+    // The press does not play or pause the presentation, its click does.  So
+    // a hold plays a paused presentation once it speeds it up, and pauses it
+    // again when it ends.
+    this.holdToSpeedUp_.begin(
+        this.presentationIsPaused(), /* playIfPaused= */ true);
+  }
+
+  /**
+   * @param {!PointerEvent} event
+   * @private
+   */
+  onHoldPointerMove_(event) {
+    if (event.pointerId != this.holdPointerId_) {
+      return;
+    }
+    const isTouch = event.pointerType == 'touch';
+    if (!isTouch && !(event.buttons & 1)) {
+      // The button was released where we could not see it.
+      this.endPointerHold_();
+      return;
+    }
+    if (this.holdToSpeedUp_.isSpedUp()) {
+      // Once sped up, the pointer may move freely.
+      return;
+    }
+    // Moving before the hold speeds up the playback makes a drag, e.g. of the
+    // view of VR content.
+    const slop = isTouch ? 10 : 4;
+    if (Math.abs(event.clientX - this.holdStartX_) > slop ||
+        Math.abs(event.clientY - this.holdStartY_) > slop) {
+      this.endPointerHold_();
+    }
+  }
+
+  /**
+   * Ends the hold of a pointer, if any.  If the hold sped up the playback, or
+   * something else ended it meanwhile, its click does nothing.
+   *
+   * @private
+   */
+  endPointerHold_() {
+    if (this.holdPointerId_ == null) {
+      return;
+    }
+    this.holdPointerId_ = null;
+    const holding = this.holdToSpeedUp_.isHolding();
+    const spedUp = this.holdToSpeedUp_.end();
+    if (!holding || spedUp) {
+      this.swallowHoldClick_ = true;
+      if (this.holdPointerType_ == 'touch') {
+        // The next tap does not make a double tap with this one.
+        this.resetLastTouchEventTime();
+        this.ignoreHoldContextMenu_ = spedUp;
+      }
+    }
   }
 
   /**
@@ -2690,7 +3271,8 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     if (available && this.castProxy_.isCasting()) {
       available = false;
     }
-    if (available && (this.player_.drmInfo() || this.player_.isAudioOnly())) {
+    if (available &&
+        (this.player_.drmInfo() || this.player_.isPlayingAudioOnly())) {
       available = false;
     }
     if (available && this.ad_) {
@@ -2703,13 +3285,25 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
   }
 
   /**
+   * Saves the current video frame as an image.
+   * When <code>format</code> or <code>imageQuality</code> are not given, the
+   * <code>saveScreenshotFormat</code> and <code>saveScreenshotQuality</code>
+   * UI configurations are used.  The file name always comes from the
+   * <code>saveScreenshotName</code> UI configuration.
+   *
    * @param {string=} format
    * @param {number=} imageQuality
    * @export
    */
-  takeScreenshot(format = 'png', imageQuality = 1) {
+  takeScreenshot(format, imageQuality) {
     if (!this.canTakeScreenshot()) {
       return;
+    }
+    if (!format) {
+      format = this.config_.saveScreenshotFormat;
+    }
+    if (imageQuality == null) {
+      imageQuality = this.config_.saveScreenshotQuality;
     }
     const mimeType = `image/${format === 'jpg' ? 'jpeg' : format}`;
     const canvas = /** @type {!HTMLCanvasElement}*/ (
@@ -2728,8 +3322,7 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     const downloadLink = /** @type {!HTMLAnchorElement}*/ (
       document.createElement('a'));
     downloadLink.href = dataURL;
-    downloadLink.download =
-        'videoframe_' + video.currentTime.toFixed(3) + '.' + format;
+    downloadLink.download = this.config_.saveScreenshotName(video, format);
     downloadLink.click();
   }
 
@@ -2804,7 +3397,7 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
    */
   frameByFrame_(step) {
     if ((this.ad_ && this.ad_.isLinear()) ||
-        this.player_.isAudioOnly()) {
+        this.player_.isPlayingAudioOnly()) {
       return;
     }
     const videoTrack = this.player_.getVideoTracks().find((t) => t.active);
@@ -2901,8 +3494,9 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
    * Add behaviors for keyboard navigation.
    * 1. Add blue outline for focused elements.
    * 2. Allow exiting overflow settings menus by pressing Esc key.
-   * 3. When navigating on overflow settings menu by pressing Tab
-   *    key or Shift+Tab keys keep the focus inside overflow menu.
+   * 3. Tab and Shift+Tab leave an open settings menu, which closes it, as
+   *    described by the ARIA Authoring Practices for menu buttons.  The arrow
+   *    keys move the focus inside the menu.  See onMenuKeyDown_().
    *
    * @param {!KeyboardEvent} event
    * @private
@@ -2912,13 +3506,6 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     this.pressedKeys_.add(event.key);
 
     const anySettingsMenusAreOpen = this.anySettingsMenusAreOpen();
-
-    if (event.key == 'Tab') {
-      // Enable blue outline for focused elements for keyboard
-      // navigation.
-      this.controlsContainer_.classList.add('shaka-keyboard-navigation');
-      this.computeOpacity();
-    }
 
     // If escape key was pressed, close any open settings menus.
     if (event.key == 'Escape') {
@@ -2930,9 +3517,10 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     }
 
     if (event.key == 'Tab') {
-      // An active menu has its own tab cycle, even in fullscreen.
-      if (anySettingsMenusAreOpen && this.keepFocusInMenu_(event)) {
-        return;
+      // Close the menu and move the focus to its opening button.  The browser
+      // then moves the focus to the next or previous control from there.
+      if (anySettingsMenusAreOpen) {
+        this.closeSettingsMenusAndRestoreFocus_();
       }
       const fullscreenElement =
           this.videoContainer_.ownerDocument.fullscreenElement;
@@ -2961,26 +3549,94 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
   }
 
   /**
-   * Keeps keyboard focus within the open menu containing the active element.
-   * @param {!Event} event
-   * @return {boolean} Whether the focus is inside an open settings menu.
+   * Returns the nearest menu that contains an element.  The overflow menu
+   * contains its submenus, so each submenu needs to be told apart from it.
+   * @param {!Element} element
+   * @return {?Element}
    * @private
    */
-  keepFocusInMenu_(event) {
-    const activeElement = this.videoContainer_.ownerDocument.activeElement;
-    // The overflow menu stays open while a nested submenu is displayed.
-    // Use the nearest registered menu containing the focus, rather than the
-    // first open menu, so each submenu has its own tab cycle.
-    let settingsMenu = activeElement;
-    while (settingsMenu &&
-           !this.menus_.some((menu) => menu == settingsMenu)) {
-      settingsMenu = settingsMenu.parentElement;
+  getMenuOf_(element) {
+    const isMenu = (e) => this.menus_.includes(e) ||
+        this.contextMenus_.includes(e);
+    let menu = element.parentElement;
+    while (menu && !isMenu(menu)) {
+      menu = menu.parentElement;
     }
-    if (!settingsMenu || settingsMenu.classList.contains('shaka-hidden')) {
-      return false;
+    return menu;
+  }
+
+  /**
+   * Supports the keyboard interaction of the ARIA Authoring Practices for
+   * menus while the focus is in a menu item: the up and down arrows move the
+   * focus to the previous and next item, Home and End to the first and last
+   * one, the right arrow opens a submenu and the left arrow returns from it.
+   * The keys are not used for playback while a menu has the focus.
+   *
+   * @param {!KeyboardEvent} event
+   * @private
+   */
+  onMenuKeyDown_(event) {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey ||
+        event.metaKey || event.shiftKey) {
+      return;
     }
-    this.keepFocusInContainer_(event, settingsMenu);
-    return true;
+    const activeElement = /** @type {HTMLElement} */ (
+      this.videoContainer_.ownerDocument.activeElement);
+    const menu = activeElement && this.getMenuOf_(activeElement);
+    if (!menu || menu.classList.contains('shaka-hidden')) {
+      return;
+    }
+    // A slider, such as the one in the playback rate menu, uses the other
+    // keys itself.  It only takes part in the up and down navigation.
+    const isSlider = activeElement.tagName == 'INPUT';
+    if (isSlider && event.key != 'ArrowUp' && event.key != 'ArrowDown') {
+      return;
+    }
+    const items = Array.from(menu.querySelectorAll('button, input')).filter(
+        (item) => this.getMenuOf_(item) == menu &&
+            shaka.ui.Controls.canTakeFocus_(item));
+    const index = items.indexOf(activeElement);
+    const last = items.length - 1;
+    let target = null;
+    switch (event.key) {
+      case 'ArrowDown':
+        target = items[index < last ? index + 1 : 0];
+        break;
+      case 'ArrowUp':
+        target = items[index > 0 ? index - 1 : last];
+        break;
+      case 'Home':
+        target = items[0];
+        break;
+      case 'End':
+        target = items[last];
+        break;
+      case 'ArrowRight':
+        if (activeElement.getAttribute('aria-haspopup') == 'true') {
+          // Opening the submenu focuses its chosen item.
+          activeElement.click();
+        }
+        break;
+      case 'ArrowLeft': {
+        // A menu has its own back button before any nested submenu.
+        const backButton = shaka.ui.Utils.getDescendantIfExists(
+            /** @type {!HTMLElement} */ (menu),
+            'shaka-back-to-overflow-button');
+        // Only submenus return to a parent menu.  The back button of a
+        // standalone menu closes it.
+        if (menu.classList.contains('shaka-sub-menu') && backButton &&
+            shaka.ui.Controls.canTakeFocus_(backButton)) {
+          /** @type {!HTMLElement} */ (backButton).click();
+        }
+        break;
+      }
+      default:
+        return;
+    }
+    event.preventDefault();
+    if (target) {
+      target.focus();
+    }
   }
 
   /**
@@ -3033,8 +3689,7 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
    * @export
    */
   showUI() {
-    const event = new Event('mousemove', {bubbles: false, cancelable: false});
-    this.onMouseMove_(event);
+    this.onUserInput_();
   }
 
   /**
@@ -3047,7 +3702,7 @@ shaka.ui.Controls = class extends shaka.util.FakeEventTarget {
     }
     this.hideUITimer_?.stop();
     // Stop the timer and invoke the callback now to hide the controls.  If we
-    // don't, the opacity style we set in onMouseMove_ will continue to override
+    // don't, the opacity style we set in onUserInput_ will continue to override
     // the opacity in CSS and force the controls to stay visible.
     this.mouseStillTimer_.tickNow();
   }

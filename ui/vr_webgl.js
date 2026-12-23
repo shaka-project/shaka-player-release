@@ -64,6 +64,9 @@ shaka.ui.VRWebgl = class {
     /** @private {?WebGLProgram} */
     this.shaderProgram_ = null;
 
+    /** @private {!Array<!WebGLShader>} */
+    this.shaders_ = [];
+
     /** @private {?WebGLBuffer} */
     this.verticesBuffer_ = null;
 
@@ -98,8 +101,24 @@ shaka.ui.VRWebgl = class {
     /** @private {boolean} */
     this.stereoscopicMode_ = false;
 
-    /** @private {?shaka.util.Timer} */
-    this.activeTimer_ = null;
+    /**
+     * How the views of each eye are stored in the video frames.
+     * @private {shaka.ui.VRWebgl.StereoLayout}
+     */
+    this.stereoLayout_ = shaka.ui.VRWebgl.StereoLayout.MONO;
+
+    /**
+     * The animation frame that renders the video while it plays, when the
+     * browser does not support requestVideoFrameCallback.
+     * @private {?number}
+     */
+    this.animationFrameId_ = null;
+
+    /**
+     * The time of the last frame uploaded by the animation frame loop.
+     * @private {number}
+     */
+    this.lastFrameTime_ = -1;
 
     /** @private {?shaka.util.Timer} */
     this.resetTimer_ = null;
@@ -124,6 +143,12 @@ shaka.ui.VRWebgl = class {
 
     /** @private {?WebGLUniformLocation} */
     this.samplerUniform_ = null;
+
+    /** @private {?WebGLUniformLocation} */
+    this.eyeRectUniform_ = null;
+
+    /** @private {?WebGLUniformLocation} */
+    this.eyeClampUniform_ = null;
 
     /** @private {?WebGLUniformLocation} */
     this.vpMatrixUniform_ = null;
@@ -172,11 +197,64 @@ shaka.ui.VRWebgl = class {
     this.eventManager_?.release();
     this.eventManager_ = null;
 
-    this.activeTimer_?.stop();
-    this.activeTimer_ = null;
+    this.stopAnimationFrames_();
 
     this.resetTimer_?.stop();
     this.resetTimer_ = null;
+
+    // The context is shared with the next instance, so delete the resources
+    // of this one.
+    this.deleteGLResources_();
+  }
+
+  /**
+   * Recreates the WebGL resources after the context was restored.  The view
+   * (orientation, field of view and stereoscopic mode) is kept.
+   */
+  restoreContext() {
+    // The resources of the lost context are no longer valid.
+    this.shaderProgram_ = null;
+    this.shaders_ = [];
+    this.verticesBuffer_ = null;
+    this.verticesTextureCoordBuffer_ = null;
+    this.verticesIndexBuffer_ = null;
+    this.texture_ = null;
+    // Size the canvas and the viewport again.
+    this.previousCanvasWidth_ = 0;
+    this.previousCanvasHeight_ = 0;
+    this.initGLResources_();
+    this.renderGL_();
+  }
+
+  /**
+   * @private
+   */
+  deleteGLResources_() {
+    const gl = this.gl_;
+    if (this.shaderProgram_) {
+      gl.deleteProgram(this.shaderProgram_);
+      this.shaderProgram_ = null;
+    }
+    for (const shader of this.shaders_) {
+      gl.deleteShader(shader);
+    }
+    this.shaders_ = [];
+    for (const buffer of [
+      this.verticesBuffer_,
+      this.verticesTextureCoordBuffer_,
+      this.verticesIndexBuffer_,
+    ]) {
+      if (buffer) {
+        gl.deleteBuffer(buffer);
+      }
+    }
+    this.verticesBuffer_ = null;
+    this.verticesTextureCoordBuffer_ = null;
+    this.verticesIndexBuffer_ = null;
+    if (this.texture_) {
+      gl.deleteTexture(this.texture_);
+      this.texture_ = null;
+    }
   }
 
   /**
@@ -214,14 +292,69 @@ shaka.ui.VRWebgl = class {
   }
 
   /**
+   * Sets how the views of each eye are stored in the video frames.  In the
+   * stereoscopic mode each eye displays its own view.  Otherwise, the left
+   * eye view is displayed.
+   *
+   * @param {shaka.ui.VRWebgl.StereoLayout} stereoLayout
+   */
+  setStereoLayout(stereoLayout) {
+    if (this.stereoLayout_ == stereoLayout) {
+      return;
+    }
+    this.stereoLayout_ = stereoLayout;
+    // The insets of the cube faces depend on the size of the views.
+    this.previousCanvasWidth_ = 0;
+    this.previousCanvasHeight_ = 0;
+    this.renderGL_(false);
+  }
+
+  /**
+   * @return {shaka.ui.VRWebgl.StereoLayout}
+   */
+  getStereoLayout() {
+    return this.stereoLayout_;
+  }
+
+  /**
+   * Returns the part of the video frame that holds the view of an eye, as
+   * [x, y, width, height] in texture coordinates.
+   *
+   * @param {number} eye 0 for the left eye, 1 for the right eye.
+   * @return {!Array<number>}
+   * @private
+   */
+  getEyeRect_(eye) {
+    switch (this.stereoLayout_) {
+      case shaka.ui.VRWebgl.StereoLayout.TOP_BOTTOM:
+        return [0, eye * 0.5, 1, 0.5];
+      case shaka.ui.VRWebgl.StereoLayout.LEFT_RIGHT:
+        return [eye * 0.5, 0, 0.5, 1];
+      default:
+        return [0, 0, 1, 1];
+    }
+  }
+
+  /**
+   * @param {number} eye 0 for the left eye, 1 for the right eye.
+   * @private
+   */
+  setEyeUniforms_(eye) {
+    const rect = this.getEyeRect_(eye);
+    const width = this.video_.videoWidth * rect[2];
+    const height = this.video_.videoHeight * rect[3];
+    this.gl_.uniform4f(this.eyeRectUniform_,
+        rect[0], rect[1], rect[2], rect[3]);
+    this.gl_.uniform2f(this.eyeClampUniform_,
+        width > 0 ? 0.5 / width : 0, height > 0 ? 0.5 / height : 0);
+  }
+
+  /**
    * @private
    */
   init_() {
     this.initMatrices_();
-    this.initGL_();
-    this.initGLShaders_();
-    this.initGLBuffers_();
-    this.initGLTexture_();
+    this.initGLResources_();
 
     const setupListeners = () => {
       if (this.video_.readyState >= HTMLMediaElement.HAVE_ENOUGH_DATA) {
@@ -232,39 +365,22 @@ shaka.ui.VRWebgl = class {
         this.renderGL_();
       });
       if (!usingFrames) {
-        let frameRate;
         this.eventManager_.listen(this.video_, 'canplaythrough', () => {
           this.renderGL_();
         });
         this.eventManager_.listen(this.video_, 'playing', () => {
-          if (this.activeTimer_) {
-            this.activeTimer_.stop();
-          }
-          if (!frameRate) {
-            const variants = this.player_.getVariantTracks();
-            for (const variant of variants) {
-              const variantFrameRate = variant.frameRate;
-              if (variantFrameRate &&
-                  (!frameRate || frameRate < variantFrameRate)) {
-                frameRate = variantFrameRate;
-              }
-            }
-          }
-          if (!frameRate) {
-            frameRate = 60;
-          }
           this.renderGL_();
-          this.activeTimer_ = new shaka.util.Timer(() => {
-            this.renderGL_();
-          }).tickNow().tickEvery(1 / frameRate);
+          this.startAnimationFrames_();
         });
         this.eventManager_.listen(this.video_, 'pause', () => {
-          if (this.activeTimer_) {
-            this.activeTimer_.stop();
-          }
-          this.activeTimer_ = null;
+          this.stopAnimationFrames_();
           this.renderGL_();
         });
+        // The view can be created while the video plays, for example when
+        // the projection changes.
+        if (!this.video_.paused) {
+          this.startAnimationFrames_();
+        }
         this.eventManager_.listen(this.video_, 'seeked', () => {
           this.renderGL_();
         });
@@ -279,6 +395,44 @@ shaka.ui.VRWebgl = class {
         HTMLMediaElement.HAVE_CURRENT_DATA,
         this.eventManager_,
         setupListeners);
+  }
+
+  /**
+   * @private
+   */
+  initGLResources_() {
+    this.initGL_();
+    this.initGLShaders_();
+    this.initGLBuffers_();
+    this.initGLTexture_();
+  }
+
+  /**
+   * Renders the video in sync with the display, uploading only new frames.
+   * @private
+   */
+  startAnimationFrames_() {
+    this.stopAnimationFrames_();
+    const loop = () => {
+      this.animationFrameId_ = requestAnimationFrame(loop);
+      const time = this.video_.currentTime;
+      if (time != this.lastFrameTime_) {
+        this.lastFrameTime_ = time;
+        this.renderGL_();
+      }
+    };
+    this.animationFrameId_ = requestAnimationFrame(loop);
+  }
+
+  /**
+   * @private
+   */
+  stopAnimationFrames_() {
+    if (this.animationFrameId_ != null) {
+      cancelAnimationFrame(this.animationFrameId_);
+      this.animationFrameId_ = null;
+    }
+    this.lastFrameTime_ = -1;
   }
 
   /**
@@ -325,6 +479,7 @@ shaka.ui.VRWebgl = class {
     this.gl_.attachShader(this.shaderProgram_, vertexShader);
     this.gl_.attachShader(this.shaderProgram_, fragmentShader);
     this.gl_.linkProgram(this.shaderProgram_);
+    this.shaders_ = [vertexShader, fragmentShader];
 
     // If creating the shader program failed, alert
     if (!this.gl_.getProgramParameter(
@@ -355,13 +510,17 @@ shaka.ui.VRWebgl = class {
     }
     this.samplerUniform_ = this.gl_.getUniformLocation(
         this.shaderProgram_, 'uSampler');
+    this.eyeRectUniform_ = this.gl_.getUniformLocation(
+        this.shaderProgram_, 'uEyeRect');
+    this.eyeClampUniform_ = this.gl_.getUniformLocation(
+        this.shaderProgram_, 'uEyeClamp');
   }
 
   /**
    * Read and generate WebGL shader
    *
    * @param {number} glType Type of shader requested.
-   * @return {?WebGLShader}
+   * @return {!WebGLShader}
    * @private
    */
   getGLShader_(glType) {
@@ -392,7 +551,9 @@ shaka.ui.VRWebgl = class {
         }
         break;
       default:
-        return null;
+        goog.asserts.assert(false, 'Unknown shader type!');
+        source = '';
+        break;
     }
 
     const shader = this.gl_.createShader(glType);
@@ -408,7 +569,7 @@ shaka.ui.VRWebgl = class {
 
     goog.asserts.assert(shader, 'Should have a shader!');
 
-    return shader;
+    return /** @type {!WebGLShader} */ (shader);
   }
 
   /**
@@ -467,9 +628,13 @@ shaka.ui.VRWebgl = class {
     const loadMode = this.player_.getLoadMode();
     const isMSE = loadMode == shaka.Player.LoadMode.MEDIA_SOURCE;
     if (!this.video_ || this.video_.readyState < 2 ||
-        (!isMSE && this.video_.playbackRate == 0)) {
+        (!isMSE && this.video_.playbackRate == 0) ||
+        this.gl_.isContextLost()) {
       return;
     }
+    // A wider field of view, or a different aspect ratio, can move the view
+    // out of the image.
+    this.rotateView_(0, 0, 0);
     shaka.ui.Matrix4x4.perspective(this.projectionMatrix_,
         this.fieldOfView_ * Math.PI / 180, this.getAspectRatio_(), 0.1, 100.0);
 
@@ -523,13 +688,15 @@ shaka.ui.VRWebgl = class {
       this.gl_.viewport(0, 0, this.canvas_.width / 2, this.canvas_.height);
     }
 
-    // Draw
+    // Draw the left eye, which is also the view of the mono mode.
+    this.setEyeUniforms_(0);
     this.gl_.drawElements(this.gl_.TRIANGLES,
         this.geometry_.indices.length, this.gl_.UNSIGNED_SHORT, 0);
 
     if (this.stereoscopicMode_) {
       this.gl_.viewport(this.canvas_.width / 2, 0,
           this.canvas_.width / 2, this.canvas_.height);
+      this.setEyeUniforms_(1);
       this.gl_.drawElements(this.gl_.TRIANGLES,
           this.geometry_.indices.length, this.gl_.UNSIGNED_SHORT, 0);
     }
@@ -624,7 +791,9 @@ shaka.ui.VRWebgl = class {
    * @private
    */
   getCubeInsetU_() {
-    const width = this.video_.videoWidth || this.previousCanvasWidth_;
+    // The inset is relative to the view of an eye.
+    const width = (this.video_.videoWidth || this.previousCanvasWidth_) *
+        this.getEyeRect_(0)[2];
     return width > 0 ? 0.5 / width : 0;
   }
 
@@ -635,7 +804,8 @@ shaka.ui.VRWebgl = class {
    * @private
    */
   getCubeInsetV_() {
-    const height = this.video_.videoHeight || this.previousCanvasHeight_;
+    const height = (this.video_.videoHeight || this.previousCanvasHeight_) *
+        this.getEyeRect_(0)[3];
     return height > 0 ? 0.5 / height : 0;
   }
 
@@ -647,15 +817,17 @@ shaka.ui.VRWebgl = class {
    * @param {!number} roll Roll.
    */
   rotateViewGlobal(yaw, pitch, roll) {
-    let yawBoundary = Infinity;
-    let pitchBoundary = 90.0 * Math.PI / 180;
+    this.rotateView_(yaw, pitch, roll);
+    this.renderGL_(false);
+  }
 
-    if (this.projectionMode_ == 'halfequirectangular' ||
-        this.projectionMode_ == 'fisheye') {
-      yawBoundary = 90.0 * Math.PI / 180;
-      pitchBoundary /= 2;
-    }
-
+  /**
+   * @param {number} yaw
+   * @param {number} pitch
+   * @param {number} roll
+   * @private
+   */
+  rotateView_(yaw, pitch, roll) {
     const matrix = this.viewMatrix_;
     const rotation = this.rotationMatrix_;
     const identity = shaka.ui.VRWebgl.IDENTITY_MATRIX_;
@@ -664,8 +836,21 @@ shaka.ui.VRWebgl = class {
     // the boundary, instead of being dropped, so fast drags still reach it.
     const clamp = (value, boundary) =>
       Math.min(Math.max(value, -boundary), boundary);
-    const positionX = clamp(this.positionX_ + yaw, yawBoundary);
-    const positionY = clamp(this.positionY_ + pitch, pitchBoundary);
+    const maxAngle = this.getMaxViewAngle_();
+    const positionY =
+        clamp(this.positionY_ + pitch, Math.min(Math.PI / 2, maxAngle));
+    let positionX = this.positionX_ + yaw;
+    if (maxAngle < Infinity) {
+      // The angle between the center of the view and the center of the
+      // content is acos(cos(yaw) * cos(pitch)).  The pitch is already in
+      // range, so this keeps the yaw where the angle is not larger than the
+      // maximum.
+      const cosine = Math.cos(maxAngle) / Math.cos(positionY);
+      // Looking straight up or down, the cosine is not a number.
+      const yawBoundary = !(cosine < 1) ? 0 :
+          cosine <= -1 ? Math.PI : Math.acos(cosine);
+      positionX = clamp(positionX, yawBoundary);
+    }
     yaw = positionX - this.positionX_;
     pitch = positionY - this.positionY_;
     this.positionX_ = positionX;
@@ -687,8 +872,35 @@ shaka.ui.VRWebgl = class {
       // Rotate local axis
       shaka.ui.Matrix4x4.multiply(matrix, rotation, matrix);
     }
+  }
 
-    this.renderGL_(false);
+  /**
+   * Content that does not cover the whole sphere only has an image around
+   * its center: a half-equirectangular frame covers the front hemisphere,
+   * and a fisheye frame a circle of its field of view.  This returns the
+   * largest angle between the center of the view and the center of the
+   * content at which the whole view stays inside the image, so that the
+   * view never shows the area outside of it.
+   *
+   * @return {number} In radians, or Infinity if the content covers the
+   *   whole sphere.
+   * @private
+   */
+  getMaxViewAngle_() {
+    let radius;
+    if (this.projectionMode_ == 'halfequirectangular') {
+      radius = Math.PI / 2;
+    } else if (this.projectionMode_ == 'fisheye') {
+      radius = this.hfov_ * Math.PI / 360;
+    } else {
+      return Infinity;
+    }
+    // The corners of the view are the farthest points from its center.
+    const tanY = Math.tan(this.fieldOfView_ * Math.PI / 360);
+    const tanX = tanY * this.getAspectRatio_();
+    const corner = Math.atan(Math.sqrt(tanX * tanX + tanY * tanY));
+    // When the view is wider than the image, it stays at the center.
+    return Math.max(0, radius - corner);
   }
 
   /**
@@ -805,8 +1017,23 @@ shaka.ui.VRWebgl = class {
 
 /**
  * @const {number}
+ * @private
  */
 shaka.ui.VRWebgl.ANIMATION_DURATION_ = 0.5;
+
+/**
+ * How the views of each eye are stored in the video frames.
+ *
+ * @enum {string}
+ */
+shaka.ui.VRWebgl.StereoLayout = {
+  // A single view.
+  MONO: 'mono',
+  // Both views in each frame, the left eye on top.
+  TOP_BOTTOM: 'top-bottom',
+  // Both views in each frame, the left eye on the left.
+  LEFT_RIGHT: 'left-right',
+};
 
 /**
  * Never modified.

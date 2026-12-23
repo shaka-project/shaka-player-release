@@ -172,6 +172,20 @@ shaka.media.StreamingEngine = class {
     this.lastMediaSourceReset_ = Date.now() / 1000;
 
     /**
+     * Whether a MediaSource reset will seek to restore the playhead, and that
+     * seek has not reached seeked() yet.
+     * @private {boolean}
+     */
+    this.restoreSeekPending_ = false;
+
+    /**
+     * The playhead position when the detached SourceBuffers were reattached,
+     * while the MediaSource reset restores it.
+     * @private {?number}
+     */
+    this.reattachTime_ = null;
+
+    /**
      * Set to true once MediaSource has been initialized with an encrypted init
      * segment while using the RESET_TO_ENCRYPTED strategy.  From then on, the
      * buffer can be kept, so the strategy behaves as KEEP for this playback
@@ -191,6 +205,7 @@ shaka.media.StreamingEngine = class {
     this.spatialVideoInfo_ = {
       projection: null,
       hfov: null,
+      stereoLayout: null,
     };
 
     /** @private {number} */
@@ -764,6 +779,7 @@ shaka.media.StreamingEngine = class {
   switchVariant(
       variant, clearBuffer = false, safeMargin = 0, force = false,
       adaptation = false) {
+    const previousVariant = this.currentVariant_;
     this.currentVariant_ = variant;
 
     if (!this.startupComplete_) {
@@ -771,18 +787,116 @@ shaka.media.StreamingEngine = class {
       return;
     }
 
-    if (variant.video) {
+    const ContentType = shaka.util.ManifestParserUtils.ContentType;
+    // Audio-only and video-only variants may be mixed with audio-video ones.
+    // A type the new variant adds needs a SourceBuffer, which only a
+    // MediaSource reset can add once playback has started.
+    let needsReset = false;
+    for (const type of [ContentType.AUDIO, ContentType.VIDEO]) {
+      const mediaState = this.mediaStates_.get(type);
+      const previousStream = previousVariant &amp;&amp; (type == ContentType.AUDIO ?
+          previousVariant.audio : previousVariant.video);
+      if (this.getVariantStream_(type) &amp;&amp; (!mediaState ||
+          (mediaState.detachedAt != null &amp;&amp; !previousStream))) {
+        needsReset = true;
+      }
+    }
+    const StreamingEngine = shaka.media.StreamingEngine;
+    if (previousVariant &amp;&amp;
+        (!previousVariant.audio != !variant.audio ||
+            !previousVariant.video != !variant.video) &amp;&amp;
+        (StreamingEngine.hasMuxedAudio_(previousVariant) ||
+            StreamingEngine.hasMuxedAudio_(variant))) {
+      // The audio moves between SourceBuffers.
+      needsReset = true;
+    }
+
+    for (const type of [ContentType.VIDEO, ContentType.AUDIO]) {
+      const stream = this.getVariantStream_(type);
+      if (!stream) {
+        continue;
+      }
+      if (!this.mediaStates_.has(type)) {
+        // It is buffered after the reset below.
+        this.mediaStates_.set(type, this.createMediaState_(stream));
+        continue;
+      }
+      // The reset clears the buffers anyway.
       this.switchInternal_(
-          variant.video, /* clearBuffer= */ clearBuffer,
+          stream, /* clearBuffer= */ clearBuffer &amp;&amp; !needsReset,
           /* safeMargin= */ safeMargin, /* force= */ force,
           /* adaptation= */ adaptation);
     }
-    if (variant.audio) {
-      this.switchInternal_(
-          variant.audio, /* clearBuffer= */ clearBuffer,
-          /* safeMargin= */ safeMargin, /* force= */ force,
-          /* adaptation= */ adaptation);
+
+    if (needsReset) {
+      this.reattach_();
+      return;
     }
+    // A type the new variant doesn't have plays out what is buffered, unless
+    // the buffer is being cleared, and its SourceBuffer is then removed.
+    for (const type of [ContentType.AUDIO, ContentType.VIDEO]) {
+      const mediaState = this.mediaStates_.get(type);
+      if (this.getVariantStream_(type) || !mediaState ||
+          mediaState.detachedAt != null) {
+        continue;
+      }
+      mediaState.endOfStream = true;
+      if (clearBuffer) {
+        this.cancelUpdate_(mediaState);
+        const presentationTime = this.playerInterface_.getPresentationTime();
+        this.abortOperations_(mediaState).catch(() => {});
+        this.detach_(mediaState, presentationTime, presentationTime);
+      } else if (!mediaState.performingUpdate &amp;&amp; !mediaState.updateTimer) {
+        this.scheduleUpdate_(mediaState, 0);
+      }
+    }
+  }
+
+
+  /**
+   * @param {shaka.util.ManifestParserUtils.ContentType} type
+   * @return {?shaka.extern.Stream} The stream of the current variant for an
+   *   audio or video type, or null if it has none (e.g. the video of an
+   *   audio-only variant mixed with audio-video ones).
+   * @private
+   */
+  getVariantStream_(type) {
+    const ContentType = shaka.util.ManifestParserUtils.ContentType;
+    if (!this.currentVariant_) {
+      return null;
+    }
+    if (type == ContentType.AUDIO) {
+      return this.currentVariant_.audio;
+    }
+    if (type == ContentType.VIDEO) {
+      return this.currentVariant_.video;
+    }
+    return null;
+  }
+
+
+  /**
+   * @param {shaka.util.ManifestParserUtils.ContentType} type
+   * @return {boolean} True for an audio or video type the current variant has
+   *   no stream for.
+   * @private
+   */
+  isMissingFromVariant_(type) {
+    const ContentType = shaka.util.ManifestParserUtils.ContentType;
+    return (type == ContentType.AUDIO || type == ContentType.VIDEO) &amp;&amp;
+        !this.getVariantStream_(type);
+  }
+
+
+  /**
+   * @param {shaka.extern.Variant} variant
+   * @return {boolean} True if the audio of the variant is multiplexed in its
+   *   video stream.
+   * @private
+   */
+  static hasMuxedAudio_(variant) {
+    return !!variant.video &amp;&amp; (variant.video.codecs.includes(',') ||
+        (!!variant.audio &amp;&amp; variant.audio.isAudioMuxedInVideo));
   }
 
 
@@ -956,36 +1070,14 @@ shaka.media.StreamingEngine = class {
     shaka.log.debug('switch: switching to Stream ' + streamTag);
 
     if (switchingMuxedAndAlternateAudio) {
-      // Then clear our cache of the last init segment, since MSE will be
-      // reloaded and no init segment will be there post-reload.
-      mediaState.lastInitSegmentReference = null;
-      // Clear cache of append window start and end, since they will need
-      // to be reapplied post-reload by streaming engine.
-      mediaState.lastAppendWindowStart = null;
-      mediaState.lastAppendWindowEnd = null;
+      this.clearSourceBufferCache_(mediaState);
 
       if (stream.isAudioMuxedInVideo) {
-        let otherState = null;
-        if (mediaState.type === ContentType.VIDEO) {
-          otherState = this.mediaStates_.get(ContentType.AUDIO);
-        } else if (mediaState.type === ContentType.AUDIO) {
-          otherState = this.mediaStates_.get(ContentType.VIDEO);
-        }
+        const otherState = this.getOtherAudioVideoState_(mediaState);
         if (otherState) {
           // First, abort all operations in progress on the other stream.
           this.abortOperations_(otherState).catch(() => {});
-          // Then clear our cache of the last init segment, since MSE will be
-          // reloaded and no init segment will be there post-reload.
-          otherState.lastInitSegmentReference = null;
-          // Clear cache of append window start and end, since they will need
-          // to be reapplied post-reload by streaming engine.
-          otherState.lastAppendWindowStart = null;
-          otherState.lastAppendWindowEnd = null;
-          // Now force the existing buffer to be cleared.  It is not necessary
-          // to perform the MSE clear operation, but this has the side-effect
-          // that our state for that stream will then match MSE's post-reload
-          // state.
-          this.forceClearBuffer_(otherState);
+          this.resetOtherStateForMediaSourceReload_(otherState);
 
           this.makeAbortDecision_(otherState).catch((error) => {
             if (this.playerInterface_) {
@@ -1176,8 +1268,10 @@ shaka.media.StreamingEngine = class {
    * within the presentation timeline.
    */
   seeked() {
-    if (!this.playerInterface_) {
-      // Already destroyed.
+    if (!this.playerInterface_ || this.destroyer_.destroyed()) {
+      // Destroyed, or being destroyed.  The Player keeps forwarding seeks
+      // while it waits for the destruction, which aborts the operations in
+      // progress, but the timers are already gone.
       return;
     }
 
@@ -1190,6 +1284,14 @@ shaka.media.StreamingEngine = class {
             shaka.media.StreamingEngine.CROSS_BOUNDARY_SEEK_TOLERANCE_);
     this.crossBoundarySeekTarget_ = null;
 
+    // The seek that restores the playhead after a MediaSource reset always
+    // lands outside the new, empty buffer.  It must not allow another
+    // recovery right away, or a decoder that keeps failing resets the
+    // MediaSource forever.
+    // See https://github.com/shaka-project/shaka-player/issues/11140
+    const restoreSeek = this.restoreSeekPending_;
+    this.restoreSeekPending_ = false;
+
     if (!crossBoundarySeek) {
       // A user seek superseded or followed the internal boundary seek.
       // mediaState.seeked will carry any required reset through the normal
@@ -1198,6 +1300,15 @@ shaka.media.StreamingEngine = class {
     }
 
     const ContentType = shaka.util.ManifestParserUtils.ContentType;
+    for (const mediaState of this.mediaStates_.values()) {
+      if (this.shouldReattach_(mediaState, presentationTime)) {
+        // The other streams' buffers are rebuilt by the reset anyway, so do
+        // not clear them first.
+        this.reattach_();
+        return;
+      }
+    }
+
     const newTimeIsBuffered = (type) => {
       return this.playerInterface_.mediaSourceEngine.isBuffered(
           type, presentationTime);
@@ -1208,8 +1319,25 @@ shaka.media.StreamingEngine = class {
       const mediaState = this.mediaStates_.get(type);
       const logPrefix = shaka.media.StreamingEngine.logPrefix_(mediaState);
 
+      if (this.isMissingFromVariant_(type)) {
+        // The current variant has no stream for it, so it plays out what is
+        // buffered at the new time, if anything.
+        if (mediaState.detachedAt == null &amp;&amp; !mediaState.performingUpdate &amp;&amp;
+            !mediaState.updateTimer) {
+          this.scheduleUpdate_(mediaState, 0);
+        }
+        continue;
+      }
+
+      if (mediaState.detachedAt != null) {
+        // There is no SourceBuffer for this type, and nothing to play here.
+        continue;
+      }
+
       if (!crossBoundarySeek &amp;&amp; !newTimeIsBuffered(type)) {
-        this.lastMediaSourceReset_ = 0;
+        if (!restoreSeek) {
+          this.lastMediaSourceReset_ = 0;
+        }
         if (mediaState.segmentPrefetch) {
           mediaState.segmentPrefetch.resetPosition();
         }
@@ -1428,6 +1556,10 @@ shaka.media.StreamingEngine = class {
       hasError: false,
       operation: null,
       dependencyMediaState: null,
+      detachedAt: null,
+      detachedEndTime: null,
+      detaching: false,
+      resets: 0,
     };
     if (stream.dependencyStream) {
       mediaState.dependencyMediaState =
@@ -1585,7 +1717,18 @@ shaka.media.StreamingEngine = class {
         }
         this.playerInterface_.mediaSourceEngine.clearLiveSeekableRange();
       }
-      await this.playerInterface_.mediaSourceEngine.setDuration(duration);
+      // A finite duration on a dynamic presentation, such as an HLS EVENT
+      // playlist, moves with every manifest update.  On HLS it is the end of
+      // the shortest playlist.  Media can already be buffered past it, when
+      // one playlist is a segment ahead of the other, or when transmuxed
+      // video ends a frame after its playlist time.  Some browsers (Chrome)
+      // accept such a reduction and remove the last frames, which leaves a
+      // gap in the buffer that the next segment doesn't fill.  So never let
+      // it cut into buffered media.
+      const keepBufferedMedia =
+          this.manifest_.presentationTimeline.isDynamic();
+      await this.playerInterface_.mediaSourceEngine.setDuration(
+          duration, keepBufferedMedia);
     } else {
       // Set the media source live duration as Infinity if the platform supports
       // it.
@@ -1658,7 +1801,9 @@ shaka.media.StreamingEngine = class {
     this.handleDeferredCloseSegmentIndexes_(mediaState);
 
     // Make sure the segment index exists. If not, create the segment index.
-    if (!mediaState.stream.segmentIndex) {
+    // A type missing from the current variant doesn't fetch anything.
+    if (!mediaState.stream.segmentIndex &amp;&amp;
+        !this.isMissingFromVariant_(mediaState.type)) {
       const thisStream = mediaState.stream;
 
       const prevCodecs = mediaState.stream.codecs;
@@ -1821,6 +1966,29 @@ shaka.media.StreamingEngine = class {
     const updateIntervalSeconds = this.config_.updateIntervalSeconds /
         Math.max(1, Math.abs(this.playerInterface_.getPlaybackRate()));
 
+    // Streams that ended before the other one, or that the current variant
+    // doesn't have, fetch nothing, so handle them even when streaming is not
+    // allowed. ManagedMediaSource disallows it once enough is buffered, which
+    // would otherwise keep them attached.
+    if (this.isMissingFromVariant_(mediaState.type)) {
+      return this.updateMissing_(mediaState,
+          this.getPresentationTime_(), updateIntervalSeconds);
+    }
+    if (mediaState.detachedAt != null) {
+      return this.updateDetached_(mediaState,
+          this.getPresentationTime_(), updateIntervalSeconds);
+    }
+    if (this.playerInterface_.getPlaybackRate() >= 0) {
+      const endTime = this.getEarlyEndTime_(mediaState);
+      const presentationTime = this.getPresentationTime_();
+      if (endTime != null &amp;&amp;
+          this.getTimeNeeded_(mediaState, presentationTime) >=
+              endTime - 1e-3) {
+        return this.updateEndedEarly_(
+            mediaState, presentationTime, endTime, updateIntervalSeconds);
+      }
+    }
+
     if (!this.playerInterface_.mediaSourceEngine.isStreamingAllowed() &amp;&amp;
         mediaState.type != ContentType.TEXT) {
       // It is not allowed to add segments yet, so we schedule an update to
@@ -1832,7 +2000,7 @@ shaka.media.StreamingEngine = class {
     const logPrefix = shaka.media.StreamingEngine.logPrefix_(mediaState);
 
     // Compute how far we've buffered ahead of the playhead.
-    const presentationTime = this.playerInterface_.getPresentationTime();
+    const presentationTime = this.getPresentationTime_();
 
     // When the playback rate is negative we are moving backwards, so the buffer
     // is filled behind the playhead instead of ahead of it.  Several of the
@@ -2032,6 +2200,11 @@ shaka.media.StreamingEngine = class {
           otherState.stream.isAudioMuxedInVideo) {
         continue;
       }
+      // Nor streams that don't buffer anything else.
+      if (otherState.detachedAt != null ||
+          this.isMissingFromVariant_(otherState.type)) {
+        continue;
+      }
       // If there is no next segment, ignore this stream.  This happens with
       // text when there's a Period with no text in it.
       if (otherState.segmentIterator &amp;&amp; !otherState.segmentIterator.current()) {
@@ -2102,6 +2275,395 @@ shaka.media.StreamingEngine = class {
           scaledBufferingGoal);
     }
     return null;
+  }
+
+
+  /**
+   * Gets the end time of a stream that ends before the other audio or video
+   * stream, so its SourceBuffer can be detached to let the other one play on.
+   * Returns null otherwise.
+   *
+   * @param {shaka.media.StreamingEngine.MediaState_} mediaState
+   * @return {?number}
+   * @private
+   */
+  getEarlyEndTime_(mediaState) {
+    const ContentType = shaka.util.ManifestParserUtils.ContentType;
+    if (this.manifest_.presentationTimeline.isDynamic() ||
+        mediaState.stream.isAudioMuxedInVideo ||
+        (mediaState.type != ContentType.AUDIO &amp;&amp;
+            mediaState.type != ContentType.VIDEO)) {
+      return null;
+    }
+    const audioState = this.mediaStates_.get(ContentType.AUDIO);
+    if (mediaState.type == ContentType.VIDEO &amp;&amp; audioState &amp;&amp;
+        audioState.stream.isAudioMuxedInVideo) {
+      // The video stream carries the audio too.
+      return null;
+    }
+    const endTime = shaka.media.StreamingEngine.getStreamEndTime_(
+        mediaState.stream);
+    if (endTime == null) {
+      return null;
+    }
+    const otherType = mediaState.type == ContentType.AUDIO ?
+        ContentType.VIDEO : ContentType.AUDIO;
+    const otherState = this.mediaStates_.get(otherType);
+    if (!otherState || otherState.stream.isAudioMuxedInVideo ||
+        this.isMissingFromVariant_(otherType)) {
+      return null;
+    }
+    const otherEndTime = shaka.media.StreamingEngine.getStreamEndTime_(
+        otherState.stream);
+    if (otherEndTime == null || otherEndTime &lt;= endTime + 1e-3) {
+      return null;
+    }
+    // Segment indexes of multi-Period presentations span all the Periods, so
+    // this also ensures the stream does not come back in a later Period.
+    return endTime;
+  }
+
+
+  /**
+   * @param {shaka.extern.Stream} stream
+   * @return {?number} The end time of the last segment, or null if unknown.
+   * @private
+   */
+  static getStreamEndTime_(stream) {
+    const index = stream.segmentIndex;
+    if (!index) {
+      return null;
+    }
+    /** @type {?number} */
+    let endTime = null;
+    /** @param {!shaka.media.SegmentIndex} segmentIndex */
+    const updateEndTime = (segmentIndex) => {
+      const numReferences = segmentIndex.getNumReferences();
+      const reference = numReferences ? segmentIndex.get(
+          segmentIndex.getNumEvicted() + numReferences - 1) : null;
+      if (reference) {
+        endTime = reference.endTime;
+      }
+    };
+    if (index instanceof shaka.media.MetaSegmentIndex) {
+      // Its own list of references is empty. The last one is in the last
+      // index with any.
+      index.forEachIndex(updateEndTime);
+    } else {
+      updateEndTime(index);
+    }
+    return endTime;
+  }
+
+
+  /**
+   * Updates a stream that has appended its last segment while the other audio
+   * or video stream goes on. Once the playhead reaches the end of its buffer,
+   * its SourceBuffer is detached, since MSE would otherwise wait for it
+   * forever. This avoids appending synthetic samples, which would not be valid
+   * for every codec, nor for encrypted content.
+   *
+   * @param {shaka.media.StreamingEngine.MediaState_} mediaState
+   * @param {number} presentationTime
+   * @param {number} endTime
+   * @param {number} updateIntervalSeconds
+   * @return {?number}
+   * @private
+   */
+  updateEndedEarly_(
+      mediaState, presentationTime, endTime, updateIntervalSeconds) {
+    const StreamingEngine = shaka.media.StreamingEngine;
+    const logPrefix = StreamingEngine.logPrefix_(mediaState);
+    // Let MSE end once the other stream has appended its last segment too.
+    mediaState.endOfStream = true;
+
+    const ContentType = shaka.util.ManifestParserUtils.ContentType;
+    const otherType = mediaState.type == ContentType.AUDIO ?
+        ContentType.VIDEO : ContentType.AUDIO;
+    const otherState = this.mediaStates_.get(otherType);
+    const otherEndTime = otherState &amp;&amp;
+        StreamingEngine.getStreamEndTime_(otherState.stream);
+    if (otherEndTime == null ||
+        otherEndTime - endTime &lt;= StreamingEngine.MIN_DETACH_TAIL_) {
+      // The other stream goes on so little that it is all buffered by the
+      // time the playhead gets here, and endOfStream() lets it play out.
+      shaka.log.debug(logPrefix, 'ended slightly before the other stream');
+      return null;
+    }
+
+    const playbackRate =
+        Math.max(1, Math.abs(this.playerInterface_.getPlaybackRate()));
+    const tolerance = this.getDetachTolerance_();
+    const bufferEnd =
+        this.playerInterface_.mediaSourceEngine.bufferEnd(mediaState.type);
+    if (bufferEnd != null &amp;&amp; presentationTime &lt; bufferEnd - tolerance) {
+      // Play out what is buffered first. The playhead can stop slightly
+      // before the buffer end due to codec padding, so do not wait for it.
+      return Math.min((bufferEnd - tolerance - presentationTime) /
+          playbackRate, updateIntervalSeconds);
+    }
+
+    if (this.playerInterface_.mediaSourceEngine.ended()) {
+      // The other stream has appended its last segment too, and an ended
+      // MediaSource plays it out on its own. Safari stalls if a SourceBuffer
+      // is removed from it.
+      shaka.log.debug(logPrefix, 'ended before the other stream');
+      return null;
+    }
+
+    this.detach_(mediaState, presentationTime, endTime);
+    return null;
+  }
+
+
+  /**
+   * Updates the stream of a type that the current variant doesn't have (e.g.
+   * the video after switching to an audio-only variant). It plays out what
+   * is buffered, and its SourceBuffer is then detached, since MSE would
+   * otherwise wait for it forever.
+   *
+   * @param {shaka.media.StreamingEngine.MediaState_} mediaState
+   * @param {number} presentationTime
+   * @param {number} updateIntervalSeconds
+   * @return {?number}
+   * @private
+   */
+  updateMissing_(mediaState, presentationTime, updateIntervalSeconds) {
+    mediaState.endOfStream = true;
+    if (mediaState.detachedAt != null) {
+      // A switch to a variant that has it brings it back.
+      return mediaState.detaching ? updateIntervalSeconds / 2 : null;
+    }
+    const mediaSourceEngine = this.playerInterface_.mediaSourceEngine;
+    const playbackRate = this.playerInterface_.getPlaybackRate();
+    const rate = Math.max(1, Math.abs(playbackRate));
+    const tolerance = this.getDetachTolerance_();
+    const buffered = playbackRate &lt; 0 ?
+        mediaSourceEngine.bufferedBehindOf(mediaState.type, presentationTime) :
+        mediaSourceEngine.bufferedAheadOf(mediaState.type, presentationTime);
+    if (buffered > tolerance) {
+      // Play out what is buffered first. The playhead can stop slightly
+      // before the buffer end due to codec padding, so do not wait for it.
+      return Math.min((buffered - tolerance) / rate, updateIntervalSeconds);
+    }
+    if (mediaSourceEngine.ended()) {
+      // An ended MediaSource plays the other streams out on its own, and
+      // Safari stalls if a SourceBuffer is removed from it. Check again,
+      // since appending after a seek opens it again.
+      return updateIntervalSeconds;
+    }
+    this.detach_(mediaState, presentationTime, presentationTime);
+    return null;
+  }
+
+
+  /**
+   * Updates a stream whose SourceBuffer is detached.
+   *
+   * @param {shaka.media.StreamingEngine.MediaState_} mediaState
+   * @param {number} presentationTime
+   * @param {number} updateIntervalSeconds
+   * @return {?number}
+   * @private
+   */
+  updateDetached_(mediaState, presentationTime, updateIntervalSeconds) {
+    mediaState.endOfStream = true;
+    if (mediaState.detaching) {
+      return updateIntervalSeconds / 2;
+    }
+    if (this.shouldReattach_(mediaState, presentationTime)) {
+      this.reattach_();
+      return null;
+    }
+    // Keep watching while playing backwards, since the playhead goes back to
+    // where the stream has content. Otherwise, a seek or a switch wakes us up.
+    return this.playerInterface_.getPlaybackRate() &lt; 0 ?
+        updateIntervalSeconds : null;
+  }
+
+
+  /**
+   * @param {shaka.media.StreamingEngine.MediaState_} mediaState
+   * @param {number} presentationTime
+   * @return {boolean} True if the stream is detached and has content to play
+   *   at or after the playhead.
+   * @private
+   */
+  shouldReattach_(mediaState, presentationTime) {
+    if (mediaState.detachedAt == null || mediaState.detaching ||
+        this.isMissingFromVariant_(mediaState.type) ||
+        this.playerInterface_.mediaSourceEngine.isReloadingMediaSource()) {
+      // While a reset restores the position, the playhead reads 0. A type
+      // the current variant doesn't have comes back with a switch.
+      return false;
+    }
+    const StreamingEngine = shaka.media.StreamingEngine;
+    const playbackRate =
+        Math.max(1, Math.abs(this.playerInterface_.getPlaybackRate()));
+    const tolerance = StreamingEngine.DETACH_TOLERANCE_ * playbackRate;
+    if (presentationTime &lt; mediaState.detachedAt - tolerance) {
+      // We went back to where the stream has content.
+      return true;
+    }
+    // A stream switch may have brought content after the detach point.
+    const endTime = StreamingEngine.getStreamEndTime_(mediaState.stream);
+    return endTime == null ||
+        (endTime > mediaState.detachedEndTime + 1e-3 &amp;&amp;
+            endTime > presentationTime + tolerance);
+  }
+
+
+  /**
+   * How close to the end of its content the playhead must get before the
+   * SourceBuffer of a stream is detached.
+   *
+   * The playhead can stop slightly before the buffer end due to codec padding.
+   * On platforms that need gap padding (e.g. Tizen), it stalls much further
+   * before it, so the SourceBuffer is detached as well once playback stops
+   * within that padding.
+   *
+   * @return {number}
+   * @private
+   */
+  getDetachTolerance_() {
+    const StreamingEngine = shaka.media.StreamingEngine;
+    const playbackRate =
+        Math.max(1, Math.abs(this.playerInterface_.getPlaybackRate()));
+    const tolerance = StreamingEngine.DETACH_TOLERANCE_ * playbackRate;
+    const video = this.playerInterface_.video;
+    if (video.readyState &lt; HTMLMediaElement.HAVE_FUTURE_DATA &amp;&amp;
+        !video.seeking) {
+      return Math.max(tolerance, this.config_.gapPadding);
+    }
+    return tolerance;
+  }
+
+
+  /**
+   * Removes the SourceBuffer of a stream that has nothing else to play.
+   *
+   * @param {shaka.media.StreamingEngine.MediaState_} mediaState
+   * @param {number} presentationTime
+   * @param {number} endTime
+   * @private
+   */
+  async detach_(mediaState, presentationTime, endTime) {
+    const logPrefix = shaka.media.StreamingEngine.logPrefix_(mediaState);
+    shaka.log.debug(logPrefix, 'detaching the SourceBuffer at',
+        presentationTime, 'since the stream ends at', endTime);
+    mediaState.detachedAt = presentationTime;
+    mediaState.detachedEndTime = endTime;
+    mediaState.detaching = true;
+    try {
+      if (!shaka.device.DeviceFactory.getDevice()
+          .supportsSourceBufferRemoval()) {
+        // Recreate the MediaSource without it instead.
+        await this.resetWithoutDetached_();
+      } else {
+        await this.playerInterface_.mediaSourceEngine.removeSourceBuffer(
+            mediaState.type);
+      }
+    } catch (error) {
+      mediaState.detaching = false;
+      if (!this.playerInterface_ || mediaState.detachedAt == null) {
+        // Destroyed or reattached in the meantime.
+        return;
+      }
+      mediaState.detachedAt = null;
+      mediaState.detachedEndTime = null;
+      await this.handleStreamingError_(
+          mediaState, /** @type {!shaka.util.Error} */ (error));
+      return;
+    }
+    mediaState.detaching = false;
+    if (!this.playerInterface_ || mediaState.detachedAt == null) {
+      // Destroyed, or reattached by a reset queued after the removal.
+      return;
+    }
+    if (!mediaState.performingUpdate &amp;&amp; !mediaState.updateTimer) {
+      // Check whether a seek or a switch happened during the removal.
+      this.scheduleUpdate_(mediaState, 0);
+    }
+  }
+
+
+  /**
+   * Recreates the MediaSource without the detached SourceBuffers, and buffers
+   * the other streams again from the playhead.
+   *
+   * @return {!Promise}
+   * @private
+   */
+  async resetWithoutDetached_() {
+    for (const mediaState of this.mediaStates_.values()) {
+      if (mediaState.detachedAt == null) {
+        mediaState.segmentIterator = null;
+        mediaState.lastSegmentReference = null;
+      }
+    }
+    await this.resetMediaSource(/* force= */ true);
+  }
+
+
+  /**
+   * Recreates the detached SourceBuffers with a MediaSource reset, and
+   * buffers again from the playhead.
+   *
+   * @private
+   */
+  reattach_() {
+    shaka.log.debug('(all): reattaching the detached SourceBuffers');
+    const ContentType = shaka.util.ManifestParserUtils.ContentType;
+    const presentationTime = this.getPresentationTime_();
+    // The streams buffer again from the playhead, which reads 0 until the
+    // reset restores it.
+    this.reattachTime_ = presentationTime;
+    for (const type of [ContentType.AUDIO, ContentType.VIDEO]) {
+      const stream = this.getVariantStream_(type);
+      let mediaState = this.mediaStates_.get(type);
+      if (!stream) {
+        if (mediaState &amp;&amp; mediaState.detachedAt == null) {
+          // The reset leaves it out, since the current variant doesn't have
+          // it.
+          mediaState.detachedAt = presentationTime;
+          mediaState.detachedEndTime = presentationTime;
+          mediaState.endOfStream = true;
+        }
+        continue;
+      }
+      if (!mediaState) {
+        mediaState = this.createMediaState_(stream);
+        this.mediaStates_.set(type, mediaState);
+      }
+      mediaState.detachedAt = null;
+      mediaState.detachedEndTime = null;
+      mediaState.segmentIterator = null;
+      mediaState.lastSegmentReference = null;
+      mediaState.endOfStream = false;
+      mediaState.seeked = true;
+    }
+    this.resetMediaSource(/* force= */ true).catch((error) => {
+      if (this.playerInterface_) {
+        this.playerInterface_.onError(
+            /** @type {!shaka.util.Error} */ (error));
+      }
+    });
+  }
+
+
+  /**
+   * @return {number} The playhead position, or where it is restored to while
+   *   a reset to reattach the SourceBuffers is in progress.
+   * @private
+   */
+  getPresentationTime_() {
+    if (this.reattachTime_ != null) {
+      if (this.playerInterface_.mediaSourceEngine.isReloadingMediaSource()) {
+        return this.reattachTime_;
+      }
+      this.reattachTime_ = null;
+    }
+    return this.playerInterface_.getPresentationTime();
   }
 
 
@@ -2304,6 +2866,19 @@ shaka.media.StreamingEngine = class {
     // we'll update the old iterator.
     const stream = mediaState.stream;
     const iter = mediaState.segmentIterator;
+    const resets = mediaState.resets;
+    // A reset recreates the SourceBuffers, which need the init segment again,
+    // and aborts the fetch, but a fetch that already finished (e.g. a
+    // prefetched segment) still gets here.  Don't append it to the new
+    // SourceBuffer.
+    const ensureNotReset = () => {
+      if (mediaState.resets != resets) {
+        throw new shaka.util.Error(
+            shaka.util.Error.Severity.CRITICAL,
+            shaka.util.Error.Category.PLAYER,
+            shaka.util.Error.Code.OPERATION_ABORTED);
+      }
+    };
 
     mediaState.performingUpdate = true;
 
@@ -2320,6 +2895,7 @@ shaka.media.StreamingEngine = class {
       if (this.fatalError_) {
         return;
       }
+      ensureNotReset();
 
       shaka.log.v2(logPrefix, 'fetching segment');
       const isReadableStreamSupported = window.ReadableStream;
@@ -2368,6 +2944,7 @@ shaka.media.StreamingEngine = class {
             if (sawMDAT) {
               const dataToAppend = remaining.subarray(0, offset);
               remaining = remaining.subarray(offset);
+              ensureNotReset();
               const nextAppendBufferInfo = await this.append_(
                   mediaState, presentationTime, stream, reference, dataToAppend,
                   /* isChunkedData= */ true, adaptation);
@@ -2415,6 +2992,7 @@ shaka.media.StreamingEngine = class {
             return;
           }
 
+          ensureNotReset();
           appendBufferInfo = await this.append_(
               mediaState, presentationTime, stream, reference, result,
               /* chunkedData= */ false, adaptation);
@@ -2463,6 +3041,7 @@ shaka.media.StreamingEngine = class {
           return;
         }
 
+        ensureNotReset();
         appendBufferInfo = await this.append_(
             mediaState, presentationTime, stream, reference, result,
             /* chunkedData= */ false, adaptation);
@@ -2488,21 +3067,8 @@ shaka.media.StreamingEngine = class {
           JSON.stringify(buffered));
 
       if (!mediaState.waitingToClearBuffer) {
-        let otherState = null;
-        if (mediaState.type === ContentType.VIDEO) {
-          otherState = this.mediaStates_.get(ContentType.AUDIO);
-        } else if (mediaState.type === ContentType.AUDIO) {
-          otherState = this.mediaStates_.get(ContentType.VIDEO);
-        }
-        if (otherState &amp;&amp; otherState.type == ContentType.AUDIO) {
-          this.playerInterface_.onSegmentAppended(reference, mediaState.stream,
-              otherState.stream.isAudioMuxedInVideo,
-              /* isDependency= */ false, appendBufferInfo.mediaTimestamp);
-        } else {
-          this.playerInterface_.onSegmentAppended(reference, mediaState.stream,
-              mediaState.stream.codecs.includes(','),
-              /* isDependency= */ false, appendBufferInfo.mediaTimestamp);
-        }
+        this.notifySegmentAppended_(mediaState, reference,
+            /* isDependency= */ false, appendBufferInfo.mediaTimestamp);
       }
 
       // Cancel the update timer, if any.
@@ -2516,6 +3082,12 @@ shaka.media.StreamingEngine = class {
       }
       goog.asserts.assert(error instanceof shaka.util.Error,
           'Should only receive a Shaka error');
+      if (mediaState.resets != resets) {
+        // A reset aborted it, and has already scheduled the next update. The
+        // abort can be slow to take effect, e.g. while a response filter runs.
+        shaka.log.v1(logPrefix, 'fetch and append aborted by a reset');
+        return;
+      }
 
       mediaState.performingUpdate = false;
 
@@ -2546,7 +3118,7 @@ shaka.media.StreamingEngine = class {
         }
         this.mediaStates_.delete(ContentType.TEXT);
       } else if (error.code == shaka.util.Error.Code.QUOTA_EXCEEDED_ERROR) {
-        await this.handleQuotaExceeded_(mediaState, error);
+        await this.handleQuotaExceeded_(mediaState, error, reference);
       } else {
         shaka.log.error(logPrefix, 'failed fetch and append: code=' +
             error.code);
@@ -2568,8 +3140,6 @@ shaka.media.StreamingEngine = class {
    * @private
    */
   async fetchAndAppendDependency_(mediaState, segmentTime, bufferingGoal) {
-    const ContentType = shaka.util.ManifestParserUtils.ContentType;
-
     const dependencyStream = mediaState.stream;
     const segmentIndex = dependencyStream.segmentIndex;
     const iterator =
@@ -2624,23 +3194,8 @@ shaka.media.StreamingEngine = class {
         }
 
         if (!mediaState.waitingToClearBuffer) {
-          let otherState = null;
-          if (mediaState.type === ContentType.VIDEO) {
-            otherState = this.mediaStates_.get(ContentType.AUDIO);
-          } else if (mediaState.type === ContentType.AUDIO) {
-            otherState = this.mediaStates_.get(ContentType.VIDEO);
-          }
-          if (otherState &amp;&amp; otherState.type == ContentType.AUDIO) {
-            this.playerInterface_.onSegmentAppended(
-                reference, mediaState.stream,
-                otherState.stream.isAudioMuxedInVideo,
-                /* isDependency= */ true, /* mediaTimestamp= */ null);
-          } else {
-            this.playerInterface_.onSegmentAppended(
-                reference, mediaState.stream,
-                mediaState.stream.codecs.includes(','),
-                /* isDependency= */ true, /* mediaTimestamp= */ null);
-          }
+          this.notifySegmentAppended_(mediaState, reference,
+              /* isDependency= */ true, /* mediaTimestamp= */ null);
         }
 
         const newestRequestedSegment =
@@ -2695,10 +3250,12 @@ shaka.media.StreamingEngine = class {
    *
    * @param {shaka.media.StreamingEngine.MediaState_} mediaState
    * @param {!shaka.util.Error} error
+   * @param {!shaka.media.SegmentReference} reference The segment that did not
+   *   fit.
    * @return {!Promise}
    * @private
    */
-  async handleQuotaExceeded_(mediaState, error) {
+  async handleQuotaExceeded_(mediaState, error, reference) {
     const logPrefix = shaka.media.StreamingEngine.logPrefix_(mediaState);
 
     // The segment cannot fit into the SourceBuffer. Ideally, MediaSource would
@@ -2738,6 +3295,15 @@ shaka.media.StreamingEngine = class {
         // arbitrary number) before updating to give the playhead a chance to
         // advance, so we don't immediately throw again.
         this.scheduleUpdate_(mediaState, 4);
+        return;
+      }
+      // This must not await before marking the stream as recovering, or
+      // another stream could pass the check above and reduce the goal too.
+      const retryDelay = this.reduceBufferingGoalToFit_(mediaState, reference);
+      if (retryDelay != null) {
+        const presentationTime = this.playerInterface_.getPresentationTime();
+        await this.evict_(mediaState, presentationTime);
+        this.scheduleUpdate_(mediaState, retryDelay);
         return;
       }
       // Reduction schedule: 80%, 60%, 40%, 20%, 16%, 12%, 8%, 4%, fail.
@@ -2790,6 +3356,50 @@ shaka.media.StreamingEngine = class {
     // arbitrary number) before updating to give the playhead a chance to
     // advance, so we don't immediately throw again.
     this.scheduleUpdate_(mediaState, 4);
+  }
+
+  /**
+   * Lowers the buffering goal to what was buffered ahead of the playhead when
+   * the segment was rejected, minus that segment, so that the next append
+   * brings the buffer back to an amount that is known to fit.
+   *
+   * @param {shaka.media.StreamingEngine.MediaState_} mediaState
+   * @param {!shaka.media.SegmentReference} reference The segment that did not
+   *   fit.
+   * @return {?number} The number of seconds after which to retry the segment,
+   *   or null if the goal cannot be derived this way, because not even one
+   *   segment fits next to the playhead or playback is backwards.  The caller
+   *   should then fall back to the reduction schedule.
+   * @private
+   */
+  reduceBufferingGoalToFit_(mediaState, reference) {
+    const playbackRate = this.playerInterface_.getPlaybackRate();
+    if (playbackRate &lt; 0) {
+      return null;
+    }
+    const presentationTime = this.playerInterface_.getPresentationTime();
+    const bufferedAhead = this.playerInterface_.mediaSourceEngine
+        .bufferedAheadOf(mediaState.type, presentationTime);
+    const segmentDuration = reference.endTime - reference.startTime;
+    const fittingGoal = bufferedAhead - segmentDuration;
+    if (fittingGoal &lt;= 0) {
+      return null;
+    }
+
+    const unscaledBufferingGoal = Math.max(
+        this.config_.rebufferingGoal, this.config_.bufferingGoal);
+    // Only ever lower the scale: a later, larger segment lowers it again.
+    this.bufferingScale_ = Math.min(
+        this.bufferingScale_, fittingGoal / unscaledBufferingGoal);
+    shaka.log.warning(
+        shaka.media.StreamingEngine.logPrefix_(mediaState),
+        'MediaSource threw QuotaExceededError:',
+        'reducing buffering goal to ' + fittingGoal.toFixed(1) + ' seconds');
+    mediaState.recovering = true;
+
+    // There is room for the segment once the playhead has played the buffer
+    // down to the new goal, which takes about one segment.
+    return segmentDuration / Math.max(1, playbackRate);
   }
 
 
@@ -2881,30 +3491,6 @@ shaka.media.StreamingEngine = class {
             let lastTimescale = null;
             const timescaleMap = new Map();
 
-            /** @type {!shaka.extern.SpatialVideoInfo} */
-            const spatialVideoInfo = {
-              projection: null,
-              hfov: null,
-            };
-
-            if (mediaState.stream) {
-              const videoLayout = mediaState.stream.videoLayout;
-              if (videoLayout) {
-                const layouts = videoLayout.split('/');
-                if (layouts.includes('PROJ-RECT')) {
-                  spatialVideoInfo.projection = 'rect';
-                } else if (layouts.includes('PROJ-EQUI')) {
-                  spatialVideoInfo.projection = 'equi';
-                } else if (layouts.includes('PROJ-HEQU')) {
-                  spatialVideoInfo.projection = 'hequ';
-                } else if (layouts.includes('PROJ-PRIM')) {
-                  spatialVideoInfo.projection = 'prim';
-                } else if (layouts.includes('PROJ-AIV')) {
-                  spatialVideoInfo.projection = 'aiv';
-                }
-              }
-            }
-
             const parser = new shaka.util.Mp4Parser();
             const Mp4Parser = shaka.util.Mp4Parser;
             const Mp4BoxParsers = shaka.util.Mp4BoxParsers;
@@ -2935,33 +3521,15 @@ shaka.media.StreamingEngine = class {
                   }
                   lastTimescale = null;
                 });
-            if (mediaState.type === ContentType.VIDEO &amp;&amp;
-                !spatialVideoInfo.projection) {
-              parser.boxes([
-                'minf',
-                'stbl',
-              ], Mp4Parser.children)
-                  .fullBox('stsd', Mp4Parser.sampleDescription)
-                  .boxes([...Mp4Parser.AVC_HEVC_VVC_DV, 'encv'],
-                      Mp4Parser.visualSampleEntry)
-                  .boxes([
-                    'vexu',
-                    'proj',
-                  ], Mp4Parser.children)
-                  .fullBox('prji', (box) => {
-                    const parsedPRJIBox = Mp4BoxParsers.parsePRJI(box.reader);
-                    spatialVideoInfo.projection = parsedPRJIBox.projection;
-                  })
-                  .box('hfov', (box) => {
-                    const parsedHFOVBox = Mp4BoxParsers.parseHFOV(box.reader);
-                    spatialVideoInfo.hfov = parsedHFOVBox.hfov;
-                  });
-            }
             parser.parse(initSegment,
                 /* partialOkay= */ true, /* stopOnPartial= */ true);
 
             if (mediaState.type === ContentType.VIDEO) {
-              this.updateSpatialVideoInfo_(spatialVideoInfo);
+              const videoLayout =
+                  mediaState.stream ? mediaState.stream.videoLayout : null;
+              this.updateSpatialVideoInfo_(
+                  Mp4BoxParsers.parseSpatialVideoInfo(
+                      initSegment, videoLayout));
             }
 
             if (timescaleMap.has(mediaState.type)) {
@@ -3037,8 +3605,6 @@ shaka.media.StreamingEngine = class {
    */
   async setProperties_(mediaState, timestampOffset, appendWindowStart,
       appendWindowEnd, reference, codecs, mimeType) {
-    const ContentType = shaka.util.ManifestParserUtils.ContentType;
-
     /**
      * @type {!Map&lt;shaka.util.ManifestParserUtils.ContentType,
      *              shaka.extern.Stream>}
@@ -3058,12 +3624,7 @@ shaka.media.StreamingEngine = class {
       const ignoreTimestampOffset = this.manifest_.sequenceMode ||
           this.manifest_.type == shaka.media.ManifestParser.HLS;
 
-      let otherState = null;
-      if (mediaState.type === ContentType.VIDEO) {
-        otherState = this.mediaStates_.get(ContentType.AUDIO);
-      } else if (mediaState.type === ContentType.AUDIO) {
-        otherState = this.mediaStates_.get(ContentType.VIDEO);
-      }
+      const otherState = this.getOtherAudioVideoState_(mediaState);
       if (otherState &amp;&amp;
           otherState.stream &amp;&amp; otherState.stream.isAudioMuxedInVideo) {
         await this.playerInterface_.mediaSourceEngine.setStreamProperties(
@@ -3107,18 +3668,72 @@ shaka.media.StreamingEngine = class {
     }
     // First, abort all operations in progress on the other stream.
     await this.abortOperations_(otherState).catch(() => {});
-    // Then clear our cache of the last init segment, since MSE will be
-    // reloaded and no init segment will be there post-reload.
-    otherState.lastInitSegmentReference = null;
-    // Clear cache of append window start and end, since they will need
-    // to be reapplied post-reload by streaming engine.
-    otherState.lastAppendWindowStart = null;
-    otherState.lastAppendWindowEnd = null;
-    // Now force the existing buffer to be cleared.  It is not necessary
-    // to perform the MSE clear operation, but this has the side-effect
-    // that our state for that stream will then match MSE's post-reload
-    // state.
+    this.resetOtherStateForMediaSourceReload_(otherState);
+  }
+
+  /**
+   * Clears the cached init segment and append window of the media state.
+   * MSE will be reloaded, so no init segment will be there post-reload, and
+   * the append window will need to be reapplied by streaming engine.
+   *
+   * @param {!shaka.media.StreamingEngine.MediaState_} mediaState
+   * @private
+   */
+  clearSourceBufferCache_(mediaState) {
+    mediaState.lastInitSegmentReference = null;
+    mediaState.lastAppendWindowStart = null;
+    mediaState.lastAppendWindowEnd = null;
+  }
+
+  /**
+   * Prepares the media state of the other content type (audio/video) for a
+   * MediaSource reload caused by this one.  Its operations must have been
+   * aborted already.
+   *
+   * @param {!shaka.media.StreamingEngine.MediaState_} otherState
+   * @private
+   */
+  resetOtherStateForMediaSourceReload_(otherState) {
+    this.clearSourceBufferCache_(otherState);
+    // Force the existing buffer to be cleared.  It is not necessary to
+    // perform the MSE clear operation, but this has the side-effect that our
+    // state for that stream will then match MSE's post-reload state.
     this.forceClearBuffer_(otherState);
+  }
+
+  /**
+   * @param {!shaka.media.StreamingEngine.MediaState_} mediaState
+   * @return {?shaka.media.StreamingEngine.MediaState_} The media state of the
+   *   other content type (audio for video and vice versa), if any.
+   * @private
+   */
+  getOtherAudioVideoState_(mediaState) {
+    const ContentType = shaka.util.ManifestParserUtils.ContentType;
+    if (mediaState.type === ContentType.VIDEO) {
+      return this.mediaStates_.get(ContentType.AUDIO) || null;
+    } else if (mediaState.type === ContentType.AUDIO) {
+      return this.mediaStates_.get(ContentType.VIDEO) || null;
+    }
+    return null;
+  }
+
+  /**
+   * Notifies the player that a segment of the media state has been appended.
+   *
+   * @param {!shaka.media.StreamingEngine.MediaState_} mediaState
+   * @param {!shaka.media.SegmentReference} reference
+   * @param {boolean} isDependency
+   * @param {?number} mediaTimestamp
+   * @private
+   */
+  notifySegmentAppended_(mediaState, reference, isDependency, mediaTimestamp) {
+    const ContentType = shaka.util.ManifestParserUtils.ContentType;
+    const otherState = this.getOtherAudioVideoState_(mediaState);
+    const isMuxed = otherState &amp;&amp; otherState.type == ContentType.AUDIO ?
+        otherState.stream.isAudioMuxedInVideo :
+        mediaState.stream.codecs.includes(',');
+    this.playerInterface_.onSegmentAppended(reference, mediaState.stream,
+        isMuxed, isDependency, mediaTimestamp);
   }
 
   /**
@@ -3775,58 +4390,38 @@ shaka.media.StreamingEngine = class {
       return false;
     }
     this.lastMediaSourceReset_ = Date.now() / 1000;
+    this.restoreSeekPending_ = true;
     const ContentType = shaka.util.ManifestParserUtils.ContentType;
     const audioMediaState = this.mediaStates_.get(ContentType.AUDIO);
-    if (audioMediaState) {
-      this.cancelUpdate_(audioMediaState);
-      if (audioMediaState.operation) {
-        audioMediaState.operation.abort();
-        audioMediaState.operation = null;
-      }
-      audioMediaState.lastInitSegmentReference = null;
-      audioMediaState.lastAppendWindowStart = null;
-      audioMediaState.lastAppendWindowEnd = null;
-      audioMediaState.lastInitSegmentReference = null;
-      audioMediaState.lastAppendWindowStart = null;
-      audioMediaState.lastAppendWindowEnd = null;
-      audioMediaState.performingUpdate = false;
-      audioMediaState.waitingToClearBuffer = false;
-      audioMediaState.clearBufferSafeMargin = 0;
-      audioMediaState.waitingToFlushBuffer = false;
-      audioMediaState.clearingBuffer = false;
-      if (audioMediaState.segmentIterator) {
-        audioMediaState.segmentIterator.resetToLastIndependent();
-      }
-    }
     const videoMediaState = this.mediaStates_.get(ContentType.VIDEO);
-    if (videoMediaState) {
-      this.cancelUpdate_(videoMediaState);
-      if (videoMediaState.operation) {
-        videoMediaState.operation.abort();
-        videoMediaState.operation = null;
-      }
-      videoMediaState.lastInitSegmentReference = null;
-      videoMediaState.lastAppendWindowStart = null;
-      videoMediaState.lastAppendWindowEnd = null;
-      videoMediaState.performingUpdate = false;
-      videoMediaState.waitingToClearBuffer = false;
-      videoMediaState.clearBufferSafeMargin = 0;
-      videoMediaState.waitingToFlushBuffer = false;
-      videoMediaState.clearingBuffer = false;
-      if (videoMediaState.segmentIterator) {
-        videoMediaState.segmentIterator.resetToLastIndependent();
-      }
+    const mediaStates = [videoMediaState, audioMediaState].filter((m) => !!m);
+    for (const mediaState of mediaStates) {
+      this.resetMediaStateForMediaSourceReset_(mediaState);
     }
     const pausedBeforeReset = this.playerInterface_.video.paused;
-    await this.playerInterface_.mediaSourceEngine.reset(
-        this.getStreamsByType_());
-    if (videoMediaState &amp;&amp; !videoMediaState.clearingBuffer &amp;&amp;
-        !videoMediaState.performingUpdate &amp;&amp; !videoMediaState.updateTimer) {
-      this.scheduleUpdate_(videoMediaState, 0);
+    // Must run after the media states are reset: getStreamsByType_() reads
+    // their segment iterators to pick codecs and MIME types.
+    const streamsByType = this.getStreamsByType_();
+    for (const mediaState of mediaStates) {
+      if (mediaState.detachedAt == null &amp;&amp;
+          !streamsByType.has(mediaState.type)) {
+        // The current variant doesn't have it, so its buffer is lost.
+        const presentationTime = this.playerInterface_.getPresentationTime();
+        mediaState.detachedAt = presentationTime;
+        mediaState.detachedEndTime = presentationTime;
+        mediaState.endOfStream = true;
+      }
+      if (mediaState.detachedAt != null) {
+        // Detached streams have nothing to play here.
+        streamsByType.delete(mediaState.type);
+      }
     }
-    if (audioMediaState &amp;&amp; !audioMediaState.clearingBuffer &amp;&amp;
-        !audioMediaState.performingUpdate &amp;&amp; !audioMediaState.updateTimer) {
-      this.scheduleUpdate_(audioMediaState, 0);
+    await this.playerInterface_.mediaSourceEngine.reset(streamsByType);
+    for (const mediaState of mediaStates) {
+      if (!mediaState.clearingBuffer &amp;&amp; !mediaState.performingUpdate &amp;&amp;
+          !mediaState.updateTimer) {
+        this.scheduleUpdate_(mediaState, 0);
+      }
     }
     if (!pausedBeforeReset) {
       this.playerInterface_.video.play();
@@ -3839,6 +4434,34 @@ shaka.media.StreamingEngine = class {
   }
 
   /**
+   * Cancels any pending work on the media state and clears the state tied to
+   * the SourceBuffer, so that streaming restarts cleanly after a MediaSource
+   * reset.
+   *
+   * @param {!shaka.media.StreamingEngine.MediaState_} mediaState
+   * @private
+   */
+  resetMediaStateForMediaSourceReset_(mediaState) {
+    mediaState.resets++;
+    this.cancelUpdate_(mediaState);
+    if (mediaState.operation) {
+      mediaState.operation.abort();
+      mediaState.operation = null;
+    }
+    mediaState.lastInitSegmentReference = null;
+    mediaState.lastAppendWindowStart = null;
+    mediaState.lastAppendWindowEnd = null;
+    mediaState.performingUpdate = false;
+    mediaState.waitingToClearBuffer = false;
+    mediaState.clearBufferSafeMargin = 0;
+    mediaState.waitingToFlushBuffer = false;
+    mediaState.clearingBuffer = false;
+    if (mediaState.segmentIterator) {
+      mediaState.segmentIterator.resetToLastIndependent();
+    }
+  }
+
+  /**
    * Update the spatial video info and notify to the app.
    *
    * @param {shaka.extern.SpatialVideoInfo} info
@@ -3846,10 +4469,12 @@ shaka.media.StreamingEngine = class {
    */
   updateSpatialVideoInfo_(info) {
     if (this.spatialVideoInfo_.projection != info.projection ||
-        this.spatialVideoInfo_.hfov != info.hfov) {
+        this.spatialVideoInfo_.hfov != info.hfov ||
+        this.spatialVideoInfo_.stereoLayout != info.stereoLayout) {
       const EventName = shaka.util.FakeEvent.EventName;
       let event;
-      if (info.projection != null || info.hfov != null) {
+      if (info.projection != null || info.hfov != null ||
+          info.stereoLayout != null) {
         const eventName = EventName.SpatialVideoInfoEvent;
         const data = (new Map()).set('detail', info);
         event = new shaka.util.FakeEvent(eventName, data);
@@ -4274,6 +4899,10 @@ shaka.media.StreamingEngine.PlayerInterface;
  *   operation: shaka.net.NetworkingEngine.PendingRequest,
  *   segmentPrefetch: shaka.media.SegmentPrefetch,
  *   dependencyMediaState: ?shaka.media.StreamingEngine.MediaState_,
+ *   detachedAt: ?number,
+ *   detachedEndTime: ?number,
+ *   detaching: boolean,
+ *   resets: number,
  * }}
  *
  * @description
@@ -4339,6 +4968,18 @@ shaka.media.StreamingEngine.PlayerInterface;
  *   (if prefetching is disabled, etc).
  * @property {?shaka.media.StreamingEngine.MediaState_} dependencyMediaState
  *   A dependency media state.
+ * @property {?number} detachedAt
+ *   The presentation time at which the SourceBuffer for this type was
+ *   detached, since the stream had nothing else to play while the other one
+ *   went on. Null while the SourceBuffer is attached.
+ * @property {?number} detachedEndTime
+ *   The end time of the stream when its SourceBuffer was detached.
+ * @property {boolean} detaching
+ *   True while the SourceBuffer is being removed.
+ * @property {number} resets
+ *   The number of MediaSource resets, so that updates started before one
+ *   don't change the state of those started after it.
+ * @private
  */
 shaka.media.StreamingEngine.MediaState_;
 
@@ -4424,6 +5065,28 @@ shaka.media.StreamingEngine.CROSS_BOUNDARY_SEEK_TOLERANCE_ = 0.1;
 
 
 /**
+ * How long, in wall-clock seconds, before the end of its buffer a stream that
+ * ends early is detached, since the playhead can stop slightly before it.
+ * Scaled by the playback rate when compared with media times.
+ *
+ * @const {number}
+ * @private
+ */
+shaka.media.StreamingEngine.DETACH_TOLERANCE_ = 0.1;
+
+
+/**
+ * The minimum time, in seconds, that a stream must go on after the other one
+ * ends to detach the other one's SourceBuffer. Shorter tails are left to
+ * endOfStream().
+ *
+ * @const {number}
+ * @private
+ */
+shaka.media.StreamingEngine.MIN_DETACH_TAIL_ = 1;
+
+
+/**
  * The threshold to decide if we are in the end or not when we need find a
  * segment.
  *
@@ -4449,13 +5112,13 @@ shaka.media.StreamingEngine.LOOKUP_TIME_DURATION_THRESHOLD_ = 1;
         </select>
     </div>
 
-    <h2><a href="index.html">Home</a></h2><h3>Tutorials</h3><ul><li class=""><a href="tutorial-welcome.html">Welcome to Shaka Player</a></li><li class=""><a href="tutorial-basic-usage.html">Basic Usage</a></li><li class=""><a href="tutorial-debugging.html">Debugging</a></li><li class=""><a href="tutorial-config.html">Configuration</a></li><li class=""><a href="tutorial-network-and-buffering-config.html">Network and Buffering Configuration</a></li><li class=""><a href="tutorial-drm-config.html">DRM Configuration</a></li><li class=""><a href="tutorial-license-server-auth.html">License Server Authentication</a></li><li class=""><a href="tutorial-license-wrapping.html">License Wrapping</a></li><li class=""><a href="tutorial-moq.html">MoQ</a></li><li class=""><a href="tutorial-preload.html">Preloading</a></li><li class=""><a href="tutorial-scte35.html">SCTE-35 Messages</a></li><li class=""><a href="tutorial-transmuxing-in-worker.html">Transmuxing in Worker</a></li><li class=""><a href="tutorial-ui.html">UI Library</a></li><li class=""><a href="tutorial-ui-customization.html">Configuring the UI</a></li><li class=""><a href="tutorial-text-displayer.html">Configuring text displayer</a></li><li class=""><a href="tutorial-screen-resolution-detection.html">Screen resolution detection</a></li><li class=""><a href="tutorial-errors.html">Error Handling</a></li><li class=""><a href="tutorial-a11y.html">Creating accessible buttons</a></li><li class=""><a href="tutorial-ad_monetization.html">Monetization with Ads</a></li><li class=""><a href="tutorial-plugins.html">Plugins and Customizing the Build</a></li><li class=""><a href="tutorial-manifest-parser.html">Manifest Parser Plugins</a></li><li class=""><a href="tutorial-architecture.html">Architecture Diagrams</a></li><li class=""><a href="tutorial-service-worker.html">Service Worker Caching</a></li><li class=""><a href="tutorial-offline.html">Offline Storage and Playback</a></li><li class=""><a href="tutorial-widevine-service-certs.html">Widevine Service Certificates</a></li><li class=""><a href="tutorial-fairplay.html">FairPlay support</a></li><li class=""><a href="tutorial-application-level-redirects.html">Application-Level Redirects</a></li><li class=""><a href="tutorial-blob-url.html">Blob URL</a></li><li class=""><a href="tutorial-selenium-grid-config.html">Selenium Grid Config</a></li><li class=""><a href="tutorial-faq.html">Frequently Asked Questions</a></li><li class=""><a href="tutorial-upgrade.html">Upgrade Guide</a></li><li class=""><a href="tutorial-upgrade-manifest.html">ManifestParser Upgrade Guide</a></li><li class=""><a href="tutorial-lcevc.html">LCEVC Quick Start</a></li><li class=""><a href="tutorial-preselection.html">DASH Preselections (Next Generation Audio)</a></li><li class=""><a href="tutorial-accessibility.html">Accessibility</a></li><li class=""><a href="tutorial-queue-manager.html">QueueManager</a></li></ul><h3>Classes</h3><ul><li class="access-public"><a href="goog.asserts.html">goog.asserts</a></li><li class="access-public"><a href="shaka.html">shaka</a></li><li class="access-public"><a href="shaka.abr.Ewma.html">shaka.abr.Ewma</a></li><li class="access-public"><a href="shaka.abr.EwmaBandwidthEstimator.html">shaka.abr.EwmaBandwidthEstimator</a></li><li class="access-export"><a href="shaka.abr.SimpleAbrManager.html">shaka.abr.SimpleAbrManager</a></li><li class="access-export"><a href="shaka.ads.AbstractAd.html">shaka.ads.AbstractAd</a></li><li class="access-export"><a href="shaka.ads.AdManager.html">shaka.ads.AdManager</a></li><li class="access-public"><a href="shaka.ads.AdsStats.html">shaka.ads.AdsStats</a></li><li class="access-export"><a href="shaka.ads.ClientSideAd.html">shaka.ads.ClientSideAd</a></li><li class="access-public"><a href="shaka.ads.ClientSideAdManager.html">shaka.ads.ClientSideAdManager</a></li><li class="access-public"><a href="shaka.ads.DashInterstitialParser.html">shaka.ads.DashInterstitialParser</a></li><li class="access-public"><a href="shaka.ads.HlsInterstitialParser.html">shaka.ads.HlsInterstitialParser</a></li><li class="access-export"><a href="shaka.ads.InterstitialAd.html">shaka.ads.InterstitialAd</a></li><li class="access-public"><a href="shaka.ads.InterstitialAdManager.html">shaka.ads.InterstitialAdManager</a></li><li class="access-public"><a href="shaka.ads.InterstitialAdSession.html">shaka.ads.InterstitialAdSession</a></li><li class="access-public"><a href="shaka.ads.InterstitialPreloadTask.html">shaka.ads.InterstitialPreloadTask</a></li><li class="access-export"><a href="shaka.ads.InterstitialStaticAd.html">shaka.ads.InterstitialStaticAd</a></li><li class="access-public"><a href="shaka.ads.InterstitialStaticPresentation.html">shaka.ads.InterstitialStaticPresentation</a></li><li class="access-public"><a href="shaka.ads.InterstitialTracker.html">shaka.ads.InterstitialTracker</a></li><li class="access-public"><a href="shaka.ads.LayoutRenderer.html">shaka.ads.LayoutRenderer</a></li><li class="access-export"><a href="shaka.ads.MediaTailorAd.html">shaka.ads.MediaTailorAd</a></li><li class="access-public"><a href="shaka.ads.MediaTailorAdManager.html">shaka.ads.MediaTailorAdManager</a></li><li class="access-export"><a href="shaka.ads.ServerSideAd.html">shaka.ads.ServerSideAd</a></li><li class="access-public"><a href="shaka.ads.ServerSideAdManager.html">shaka.ads.ServerSideAdManager</a></li><li class="access-public"><a href="shaka.ads.SvtaInterstitialParser.html">shaka.ads.SvtaInterstitialParser</a></li><li class="access-public"><a href="shaka.ads.SvtaInterstitialTracker.html">shaka.ads.SvtaInterstitialTracker</a></li><li class="access-public"><a href="shaka.ads.SvtaInterstitialTracker.SlotTracker.html">shaka.ads.SvtaInterstitialTracker.SlotTracker</a></li><li class="access-export"><a href="shaka.ads.Utils.html">shaka.ads.Utils</a></li><li class="access-public"><a href="shaka.ads.VastInterstitialParser.html">shaka.ads.VastInterstitialParser</a></li><li class="access-export"><a href="shaka.cast.CastProxy.html">shaka.cast.CastProxy</a></li><li class="access-export"><a href="shaka.cast.CastReceiver.html">shaka.cast.CastReceiver</a></li><li class="access-public"><a href="shaka.cast.CastSender.html">shaka.cast.CastSender</a></li><li class="access-public"><a href="shaka.cast.CastUtils.html">shaka.cast.CastUtils</a></li><li class="access-public"><a href="shaka.cea.Cea608DataChannel.html">shaka.cea.Cea608DataChannel</a></li><li class="access-public"><a href="shaka.cea.Cea608Memory.html">shaka.cea.Cea608Memory</a></li><li class="access-public"><a href="shaka.cea.Cea708Service.html">shaka.cea.Cea708Service</a></li><li class="access-public"><a href="shaka.cea.Cea708Window.html">shaka.cea.Cea708Window</a></li><li class="access-export"><a href="shaka.cea.CeaDecoder.html">shaka.cea.CeaDecoder</a></li><li class="access-public"><a href="shaka.cea.CeaUtils-shaka.cea.CeaUtils.StyledChar.html">shaka.cea.CeaUtils~shaka.cea.CeaUtils.StyledChar</a></li><li class="access-public"><a href="shaka.cea.DtvccPacketBuilder.html">shaka.cea.DtvccPacketBuilder</a></li><li class="access-public"><a href="shaka.cea.DummyCaptionDecoder.html">shaka.cea.DummyCaptionDecoder</a></li><li class="access-public"><a href="shaka.cea.DummyCeaParser.html">shaka.cea.DummyCeaParser</a></li><li class="access-export"><a href="shaka.cea.Mp4CeaParser.html">shaka.cea.Mp4CeaParser</a></li><li class="access-public"><a href="shaka.cea.SeiProcessor.html">shaka.cea.SeiProcessor</a></li><li class="access-export"><a href="shaka.cea.TsCeaParser.html">shaka.cea.TsCeaParser</a></li><li class="access-public"><a href="shaka.cea-shaka.cea.DtvccPacket.html">shaka.cea~shaka.cea.DtvccPacket</a></li><li class="access-public"><a href="shaka.codec.AAC.html">shaka.codec.AAC</a></li><li class="access-public"><a href="shaka.codec.Ac3.html">shaka.codec.Ac3</a></li><li class="access-public"><a href="shaka.codec.ADTS.html">shaka.codec.ADTS</a></li><li class="access-public"><a href="shaka.codec.AV1.html">shaka.codec.AV1</a></li><li class="access-public"><a href="shaka.codec.DolbyVision.html">shaka.codec.DolbyVision</a></li><li class="access-public"><a href="shaka.codec.Ec3.html">shaka.codec.Ec3</a></li><li class="access-public"><a href="shaka.codec.Flac.html">shaka.codec.Flac</a></li><li class="access-public"><a href="shaka.codec.H264.html">shaka.codec.H264</a></li><li class="access-public"><a href="shaka.codec.H265.html">shaka.codec.H265</a></li><li class="access-public"><a href="shaka.codec.MpegAudio.html">shaka.codec.MpegAudio</a></li><li class="access-public"><a href="shaka.codec.Opus.html">shaka.codec.Opus</a></li><li class="access-public"><a href="shaka.codec.Vorbis.html">shaka.codec.Vorbis</a></li><li class="access-public"><a href="shaka.codec.VP9.html">shaka.codec.VP9</a></li><li class="access-public"><a href="shaka.dash.ContentProtection.html">shaka.dash.ContentProtection</a></li><li class="access-export"><a href="shaka.dash.DashParser.html">shaka.dash.DashParser</a></li><li class="access-public"><a href="shaka.dash.MpdUtils.html">shaka.dash.MpdUtils</a></li><li class="access-public"><a href="shaka.dash.SegmentBase.html">shaka.dash.SegmentBase</a></li><li class="access-public"><a href="shaka.dash.SegmentList.html">shaka.dash.SegmentList</a></li><li class="access-public"><a href="shaka.dash.SegmentTemplate.html">shaka.dash.SegmentTemplate</a></li><li class="access-private"><a href="shaka.dash.SegmentTemplate.FixedDurationSegmentIndex_.html">shaka.dash.SegmentTemplate.FixedDurationSegmentIndex_</a></li><li class="access-public"><a href="shaka.dash.ServiceDescriptionParser.html">shaka.dash.ServiceDescriptionParser</a></li><li class="access-private"><a href="shaka.dash.TimelineSegmentIndex.html">shaka.dash.TimelineSegmentIndex</a></li><li class="access-public"><a href="shaka.Deprecate.html">shaka.Deprecate</a></li><li class="access-public"><a href="shaka.deprecate.Enforcer.html">shaka.deprecate.Enforcer</a></li><li class="access-public"><a href="shaka.deprecate.Version.html">shaka.deprecate.Version</a></li><li class="access-public"><a href="shaka.device.AbstractDevice.html">shaka.device.AbstractDevice</a></li><li class="access-public"><a href="shaka.device.AppleBrowser.html">shaka.device.AppleBrowser</a></li><li class="access-public"><a href="shaka.device.Chromecast.html">shaka.device.Chromecast</a></li><li class="access-public"><a href="shaka.device.DefaultBrowser.html">shaka.device.DefaultBrowser</a></li><li class="access-public"><a href="shaka.device.Hisense.html">shaka.device.Hisense</a></li><li class="access-public"><a href="shaka.device.PlayStation.html">shaka.device.PlayStation</a></li><li class="access-public"><a href="shaka.device.TitanOS.html">shaka.device.TitanOS</a></li><li class="access-public"><a href="shaka.device.TiVoOS.html">shaka.device.TiVoOS</a></li><li class="access-public"><a href="shaka.device.Tizen.html">shaka.device.Tizen</a></li><li class="access-public"><a href="shaka.device.Vizio.html">shaka.device.Vizio</a></li><li class="access-public"><a href="shaka.device.WebKitSTB.html">shaka.device.WebKitSTB</a></li><li class="access-public"><a href="shaka.device.WebOS.html">shaka.device.WebOS</a></li><li class="access-public"><a href="shaka.device.Xbox.html">shaka.device.Xbox</a></li><li class="access-public"><a href="shaka.drm.DrmEngine.html">shaka.drm.DrmEngine</a></li><li class="access-export"><a href="shaka.drm.FairPlay.html">shaka.drm.FairPlay</a></li><li class="access-public"><a href="shaka.drm.PlayReady.html">shaka.drm.PlayReady</a></li><li class="access-public"><a href="shaka.extern.html">shaka.extern</a></li><li class="access-public"><a href="shaka.hls.Attribute.html">shaka.hls.Attribute</a></li><li class="access-export"><a href="shaka.hls.HlsParser.html">shaka.hls.HlsParser</a></li><li class="access-public"><a href="shaka.hls.ManifestTextParser.html">shaka.hls.ManifestTextParser</a></li><li class="access-public"><a href="shaka.hls.Playlist.html">shaka.hls.Playlist</a></li><li class="access-public"><a href="shaka.hls.Segment.html">shaka.hls.Segment</a></li><li class="access-public"><a href="shaka.hls.Tag.html">shaka.hls.Tag</a></li><li class="access-export"><a href="shaka.lcevc.Dec.html">shaka.lcevc.Dec</a></li><li class="access-export"><a href="shaka.log.html">shaka.log</a></li><li class="access-export"><a href="shaka.media.AdaptationSet.html">shaka.media.AdaptationSet</a></li><li class="access-public"><a href="shaka.media.BufferingObserver.html">shaka.media.BufferingObserver</a></li><li class="access-public"><a href="shaka.media.Capabilities.html">shaka.media.Capabilities</a></li><li class="access-public"><a href="shaka.media.ClearKeyWebCryptoDecryptor.html">shaka.media.ClearKeyWebCryptoDecryptor</a></li><li class="access-export"><a href="shaka.media.ClosedCaptionParser.html">shaka.media.ClosedCaptionParser</a></li><li class="access-public"><a href="shaka.media.ContentWorkarounds.html">shaka.media.ContentWorkarounds</a></li><li class="access-public"><a href="shaka.media.GapJumpingController.html">shaka.media.GapJumpingController</a></li><li class="access-export"><a href="shaka.media.InitSegmentReference.html">shaka.media.InitSegmentReference</a></li><li class="access-public"><a href="shaka.media.ManifestFilterer.html">shaka.media.ManifestFilterer</a></li><li class="access-export"><a href="shaka.media.ManifestParser.html">shaka.media.ManifestParser</a></li><li class="access-public"><a href="shaka.media.MediaSourceEngine.html">shaka.media.MediaSourceEngine</a></li><li class="access-public"><a href="shaka.media.MediaSourcePlayhead.html">shaka.media.MediaSourcePlayhead</a></li><li class="access-export"><a href="shaka.media.MetaSegmentIndex.html">shaka.media.MetaSegmentIndex</a></li><li class="access-public"><a href="shaka.media.PlayheadObserverManager.html">shaka.media.PlayheadObserverManager</a></li><li class="access-public"><a href="shaka.media.PlayRateController.html">shaka.media.PlayRateController</a></li><li class="access-public"><a href="shaka.media.PreferenceBasedCriteria.html">shaka.media.PreferenceBasedCriteria</a></li><li class="access-export"><a href="shaka.media.PreloadManager.html">shaka.media.PreloadManager</a></li><li class="access-export"><a href="shaka.media.PresentationTimeline.html">shaka.media.PresentationTimeline</a></li><li class="access-public"><a href="shaka.media.ProgramDateTimeObserver.html">shaka.media.ProgramDateTimeObserver</a></li><li class="access-public"><a href="shaka.media.QualityObserver.html">shaka.media.QualityObserver</a></li><li class="access-public"><a href="shaka.media.RegionObserver.html">shaka.media.RegionObserver</a></li><li class="access-public"><a href="shaka.media.RegionTimeline.html">shaka.media.RegionTimeline</a></li><li class="access-export"><a href="shaka.media.SegmentIndex.html">shaka.media.SegmentIndex</a></li><li class="access-export"><a href="shaka.media.SegmentIterator.html">shaka.media.SegmentIterator</a></li><li class="access-public"><a href="shaka.media.SegmentPrefetch.html">shaka.media.SegmentPrefetch</a></li><li class="access-public"><a href="shaka.media.SegmentPrefetchOperation.html">shaka.media.SegmentPrefetchOperation</a></li><li class="access-export"><a href="shaka.media.SegmentReference.html">shaka.media.SegmentReference</a></li><li class="access-public"><a href="shaka.media.SegmentUtils.html">shaka.media.SegmentUtils</a></li><li class="access-public"><a href="shaka.media.SkipRangeController.html">shaka.media.SkipRangeController</a></li><li class="access-public"><a href="shaka.media.SrcEqualsPlayhead.html">shaka.media.SrcEqualsPlayhead</a></li><li class="access-public"><a href="shaka.media.StallDetector.html">shaka.media.StallDetector</a></li><li class="access-public"><a href="shaka.media.StallDetector.MediaElementImplementation.html">shaka.media.StallDetector.MediaElementImplementation</a></li><li class="access-public"><a href="shaka.media.StreamingEngine.html">shaka.media.StreamingEngine</a></li><li class="access-public"><a href="shaka.media.TimeRangesUtils.html">shaka.media.TimeRangesUtils</a></li><li class="access-public"><a href="shaka.media.VideoWrapper.html">shaka.media.VideoWrapper</a></li><li class="access-public"><a href="shaka.media.VideoWrapper.PlayheadMover.html">shaka.media.VideoWrapper.PlayheadMover</a></li><li class="access-export"><a href="shaka.metadata.Id3Utils.html">shaka.metadata.Id3Utils</a></li><li class="access-export"><a href="shaka.metadata.Id3V1Utils.html">shaka.metadata.Id3V1Utils</a></li><li class="access-export"><a href="shaka.metadata.IlstUtils.html">shaka.metadata.IlstUtils</a></li><li class="access-export"><a href="shaka.metadata.Metadata.html">shaka.metadata.Metadata</a></li><li class="access-export"><a href="shaka.metadata.VorbisUtils.html">shaka.metadata.VorbisUtils</a></li><li class="access-public"><a href="shaka.mkv.MatroskaClusterParser.html">shaka.mkv.MatroskaClusterParser</a></li><li class="access-public"><a href="shaka.mkv.MatroskaCodecs.html">shaka.mkv.MatroskaCodecs</a></li><li class="access-public"><a href="shaka.mkv.MatroskaIndexParser.html">shaka.mkv.MatroskaIndexParser</a></li><li class="access-export"><a href="shaka.mkv.MatroskaParser.html">shaka.mkv.MatroskaParser</a></li><li class="access-public"><a href="shaka.msf.CatalogStore.html">shaka.msf.CatalogStore</a></li><li class="access-public"><a href="shaka.msf.Compression.html">shaka.msf.Compression</a></li><li class="access-export"><a href="shaka.msf.DialectRegistry.html">shaka.msf.DialectRegistry</a></li><li class="access-public"><a href="shaka.msf.draft18.Codec.html">shaka.msf.draft18.Codec</a></li><li class="access-public"><a href="shaka.msf.draft18.Dialect.html">shaka.msf.draft18.Dialect</a></li><li class="access-public"><a href="shaka.msf.draft18.MessageWriter.html">shaka.msf.draft18.MessageWriter</a></li><li class="access-public"><a href="shaka.msf.draft18.Session.html">shaka.msf.draft18.Session</a></li><li class="access-public"><a href="shaka.msf.draft20.Dialect.html">shaka.msf.draft20.Dialect</a></li><li class="access-public"><a href="shaka.msf.draft20.MessageWriter.html">shaka.msf.draft20.MessageWriter</a></li><li class="access-public"><a href="shaka.msf.draft22.Dialect.html">shaka.msf.draft22.Dialect</a></li><li class="access-public"><a href="shaka.msf.draft22.MessageWriter.html">shaka.msf.draft22.MessageWriter</a></li><li class="access-public"><a href="shaka.msf.EventTimeline.html">shaka.msf.EventTimeline</a></li><li class="access-public"><a href="shaka.msf.JoinGate.html">shaka.msf.JoinGate</a></li><li class="access-public"><a href="shaka.msf.LOCMAFParser.html">shaka.msf.LOCMAFParser</a></li><li class="access-public"><a href="shaka.msf.LOCParser.html">shaka.msf.LOCParser</a></li><li class="access-public"><a href="shaka.msf.MediaTimeline.html">shaka.msf.MediaTimeline</a></li><li class="access-export"><a href="shaka.msf.MSFParser.html">shaka.msf.MSFParser</a></li><li class="access-export"><a href="shaka.msf.MSFPresentationTimeline.html">shaka.msf.MSFPresentationTimeline</a></li><li class="access-export"><a href="shaka.msf.MSFTransport.html">shaka.msf.MSFTransport</a></li><li class="access-public"><a href="shaka.msf.packaging.Cmaf.html">shaka.msf.packaging.Cmaf</a></li><li class="access-public"><a href="shaka.msf.packaging.CmafSegmenter.html">shaka.msf.packaging.CmafSegmenter</a></li><li class="access-public"><a href="shaka.msf.packaging.Loc.html">shaka.msf.packaging.Loc</a></li><li class="access-public"><a href="shaka.msf.packaging.Locmaf.html">shaka.msf.packaging.Locmaf</a></li><li class="access-public"><a href="shaka.msf.packaging.LocmafSegmenter.html">shaka.msf.packaging.LocmafSegmenter</a></li><li class="access-public"><a href="shaka.msf.packaging.LocSegmenter.html">shaka.msf.packaging.LocSegmenter</a></li><li class="access-public"><a href="shaka.msf.packaging.M2ts.html">shaka.msf.packaging.M2ts</a></li><li class="access-public"><a href="shaka.msf.packaging.M2tsSegmenter.html">shaka.msf.packaging.M2tsSegmenter</a></li><li class="access-export"><a href="shaka.msf.PackagingRegistry.html">shaka.msf.PackagingRegistry</a></li><li class="access-public"><a href="shaka.msf.Reader.html">shaka.msf.Reader</a></li><li class="access-public"><a href="shaka.msf.TrackAliasRegistry.html">shaka.msf.TrackAliasRegistry</a></li><li class="access-public"><a href="shaka.msf.Writer.html">shaka.msf.Writer</a></li><li class="access-public"><a href="shaka.net.Backoff.html">shaka.net.Backoff</a></li><li class="access-export"><a href="shaka.net.DataUriPlugin.html">shaka.net.DataUriPlugin</a></li><li class="access-export"><a href="shaka.net.HttpFetchPlugin.html">shaka.net.HttpFetchPlugin</a></li><li class="access-private"><a href="shaka.net.HttpFetchPlugin.BodyBuffer_.html">shaka.net.HttpFetchPlugin.BodyBuffer_</a></li><li class="access-export"><a href="shaka.net.HttpPluginUtils.html">shaka.net.HttpPluginUtils</a></li><li class="access-export"><a href="shaka.net.HttpXHRPlugin.html">shaka.net.HttpXHRPlugin</a></li><li class="access-export"><a href="shaka.net.NetworkingEngine.html">shaka.net.NetworkingEngine</a></li><li class="access-export"><a href="shaka.net.NetworkingEngine.NumBytesRemainingClass.html">shaka.net.NetworkingEngine.NumBytesRemainingClass</a></li><li class="access-export"><a href="shaka.net.NetworkingEngine.PendingRequest.html">shaka.net.NetworkingEngine.PendingRequest</a></li><li class="access-public"><a href="shaka.net.NetworkingUtils.html">shaka.net.NetworkingUtils</a></li><li class="access-public"><a href="shaka.offline.DownloadInfo.html">shaka.offline.DownloadInfo</a></li><li class="access-public"><a href="shaka.offline.DownloadManager.html">shaka.offline.DownloadManager</a></li><li class="access-public"><a href="shaka.offline.DownloadProgressEstimator.html">shaka.offline.DownloadProgressEstimator</a></li><li class="access-public"><a href="shaka.offline.indexeddb.BaseStorageCell.html">shaka.offline.indexeddb.BaseStorageCell</a></li><li class="access-public"><a href="shaka.offline.indexeddb.DBConnection.html">shaka.offline.indexeddb.DBConnection</a></li><li class="access-public"><a href="shaka.offline.indexeddb.DBOperation.html">shaka.offline.indexeddb.DBOperation</a></li><li class="access-public"><a href="shaka.offline.indexeddb.EmeSessionStorageCell.html">shaka.offline.indexeddb.EmeSessionStorageCell</a></li><li class="access-public"><a href="shaka.offline.indexeddb.StorageMechanism.html">shaka.offline.indexeddb.StorageMechanism</a></li><li class="access-public"><a href="shaka.offline.indexeddb.V1StorageCell.html">shaka.offline.indexeddb.V1StorageCell</a></li><li class="access-public"><a href="shaka.offline.indexeddb.V2StorageCell.html">shaka.offline.indexeddb.V2StorageCell</a></li><li class="access-public"><a href="shaka.offline.indexeddb.V5StorageCell.html">shaka.offline.indexeddb.V5StorageCell</a></li><li class="access-public"><a href="shaka.offline.ManifestConverter.html">shaka.offline.ManifestConverter</a></li><li class="access-public"><a href="shaka.offline.OfflineManifestParser.html">shaka.offline.OfflineManifestParser</a></li><li class="access-export"><a href="shaka.offline.OfflineScheme.html">shaka.offline.OfflineScheme</a></li><li class="access-public"><a href="shaka.offline.OfflineUri.html">shaka.offline.OfflineUri</a></li><li class="access-public"><a href="shaka.offline.SessionDeleter.html">shaka.offline.SessionDeleter</a></li><li class="access-export"><a href="shaka.offline.Storage.html">shaka.offline.Storage</a></li><li class="access-export"><a href="shaka.offline.StorageMuxer.html">shaka.offline.StorageMuxer</a></li><li class="access-public"><a href="shaka.offline.StoredContentUtils.html">shaka.offline.StoredContentUtils</a></li><li class="access-public"><a href="shaka.offline.StreamBandwidthEstimator.html">shaka.offline.StreamBandwidthEstimator</a></li><li class="access-export"><a href="shaka.Player.html">shaka.Player</a></li><li class="access-export"><a href="shaka.polyfill.html">shaka.polyfill</a></li><li class="access-export"><a href="shaka.polyfill.Aria.html">shaka.polyfill.Aria</a></li><li class="access-export"><a href="shaka.polyfill.ElementClosest.html">shaka.polyfill.ElementClosest</a></li><li class="access-export"><a href="shaka.polyfill.EmeEncryptionScheme.html">shaka.polyfill.EmeEncryptionScheme</a></li><li class="access-public"><a href="shaka.polyfill.EmeEncryptionSchemePolyfillMediaKeySystemAccess.html">shaka.polyfill.EmeEncryptionSchemePolyfillMediaKeySystemAccess</a></li><li class="access-export"><a href="shaka.polyfill.Fullscreen.html">shaka.polyfill.Fullscreen</a></li><li class="access-export"><a href="shaka.polyfill.Map.html">shaka.polyfill.Map</a></li><li class="access-export"><a href="shaka.polyfill.MCapEncryptionScheme.html">shaka.polyfill.MCapEncryptionScheme</a></li><li class="access-export"><a href="shaka.polyfill.MediaCapabilities.html">shaka.polyfill.MediaCapabilities</a></li><li class="access-public"><a href="shaka.polyfill.MediaKeyStatusMap.html">shaka.polyfill.MediaKeyStatusMap</a></li><li class="access-export"><a href="shaka.polyfill.MediaSource.html">shaka.polyfill.MediaSource</a></li><li class="access-export"><a href="shaka.polyfill.Orientation.html">shaka.polyfill.Orientation</a></li><li class="access-export"><a href="shaka.polyfill.PatchedMediaKeysApple.html">shaka.polyfill.PatchedMediaKeysApple</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysApple.MediaKeys.html">shaka.polyfill.PatchedMediaKeysApple.MediaKeys</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysApple.MediaKeySession.html">shaka.polyfill.PatchedMediaKeysApple.MediaKeySession</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysApple.MediaKeySystemAccess.html">shaka.polyfill.PatchedMediaKeysApple.MediaKeySystemAccess</a></li><li class="access-export"><a href="shaka.polyfill.PatchedMediaKeysCert.html">shaka.polyfill.PatchedMediaKeysCert</a></li><li class="access-export"><a href="shaka.polyfill.PatchedMediaKeysWebkit.html">shaka.polyfill.PatchedMediaKeysWebkit</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysWebkit.MediaKeys.html">shaka.polyfill.PatchedMediaKeysWebkit.MediaKeys</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysWebkit.MediaKeySession.html">shaka.polyfill.PatchedMediaKeysWebkit.MediaKeySession</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysWebkit.MediaKeySystemAccess.html">shaka.polyfill.PatchedMediaKeysWebkit.MediaKeySystemAccess</a></li><li class="access-export"><a href="shaka.polyfill.PiPWebkit.html">shaka.polyfill.PiPWebkit</a></li><li class="access-export"><a href="shaka.polyfill.RandomUUID.html">shaka.polyfill.RandomUUID</a></li><li class="access-export"><a href="shaka.polyfill.Symbol.html">shaka.polyfill.Symbol</a></li><li class="access-export"><a href="shaka.polyfill.TypedArray.html">shaka.polyfill.TypedArray</a></li><li class="access-export"><a href="shaka.polyfill.URLSearchParams.html">shaka.polyfill.URLSearchParams</a></li><li class="access-private"><a href="shaka.polyfill.URLSearchParams.html#.URLSearchParams_">shaka.polyfill.URLSearchParams.URLSearchParams_</a></li><li class="access-export"><a href="shaka.polyfill.VideoFrameCallback.html">shaka.polyfill.VideoFrameCallback</a></li><li class="access-export"><a href="shaka.polyfill.VideoPlaybackQuality.html">shaka.polyfill.VideoPlaybackQuality</a></li><li class="access-export"><a href="shaka.polyfill.VideoPlayPromise.html">shaka.polyfill.VideoPlayPromise</a></li><li class="access-export"><a href="shaka.polyfill.VTTCue.html">shaka.polyfill.VTTCue</a></li><li class="access-export"><a href="shaka.queue.QueueManager.html">shaka.queue.QueueManager</a></li><li class="access-export"><a href="shaka.text.Cue.html">shaka.text.Cue</a></li><li class="access-export"><a href="shaka.text.CueRegion.html">shaka.text.CueRegion</a></li><li class="access-export"><a href="shaka.text.MatroskaTextParser.html">shaka.text.MatroskaTextParser</a></li><li class="access-export"><a href="shaka.text.Mp4TtmlParser.html">shaka.text.Mp4TtmlParser</a></li><li class="access-export"><a href="shaka.text.Mp4VttParser.html">shaka.text.Mp4VttParser</a></li><li class="access-export"><a href="shaka.text.NativeTextDisplayer.html">shaka.text.NativeTextDisplayer</a></li><li class="access-public"><a href="shaka.text.SpeechRecognitionController.html">shaka.text.SpeechRecognitionController</a></li><li class="access-public"><a href="shaka.text.SpeechRenderer.html">shaka.text.SpeechRenderer</a></li><li class="access-public"><a href="shaka.text.SpeechToText.html">shaka.text.SpeechToText</a></li><li class="access-public"><a href="shaka.text.SpeechTranslatorController.html">shaka.text.SpeechTranslatorController</a></li><li class="access-export"><a href="shaka.text.SrtTextParser.html">shaka.text.SrtTextParser</a></li><li class="access-export"><a href="shaka.text.SsaTextParser.html">shaka.text.SsaTextParser</a></li><li class="access-export"><a href="shaka.text.StubTextDisplayer.html">shaka.text.StubTextDisplayer</a></li><li class="access-export"><a href="shaka.text.TextEngine.html">shaka.text.TextEngine</a></li><li class="access-export"><a href="shaka.text.TtmlTextParser.html">shaka.text.TtmlTextParser</a></li><li class="access-private"><a href="shaka.text.TtmlTextParser.RateInfo_.html">shaka.text.TtmlTextParser.RateInfo_</a></li><li class="access-export"><a href="shaka.text.UITextDisplayer.html">shaka.text.UITextDisplayer</a></li><li class="access-export"><a href="shaka.text.VttTextParser.html">shaka.text.VttTextParser</a></li><li class="access-export"><a href="shaka.text.WebVttGenerator.html">shaka.text.WebVttGenerator</a></li><li class="access-export"><a href="shaka.transmuxer.AacTransmuxer.html">shaka.transmuxer.AacTransmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.Ac3Transmuxer.html">shaka.transmuxer.Ac3Transmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.BaseTransmuxer.html">shaka.transmuxer.BaseTransmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.Ec3Transmuxer.html">shaka.transmuxer.Ec3Transmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.LocTransmuxer.html">shaka.transmuxer.LocTransmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.MatroskaTransmuxer.html">shaka.transmuxer.MatroskaTransmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.Mp3Transmuxer.html">shaka.transmuxer.Mp3Transmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.MpegTsTransmuxer.html">shaka.transmuxer.MpegTsTransmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.TransmuxerEngine.html">shaka.transmuxer.TransmuxerEngine</a></li><li class="access-export"><a href="shaka.transmuxer.TransmuxerProxy.html">shaka.transmuxer.TransmuxerProxy</a></li><li class="access-public"><a href="shaka.transmuxer.TransmuxerUtils.html">shaka.transmuxer.TransmuxerUtils</a></li><li class="access-export"><a href="shaka.transmuxer.TransmuxerWorker.html">shaka.transmuxer.TransmuxerWorker</a></li><li class="access-export"><a href="shaka.transmuxer.TsTransmuxer.html">shaka.transmuxer.TsTransmuxer</a></li><li class="access-export"><a href="shaka.ui.AdInfo.html">shaka.ui.AdInfo</a></li><li class="access-export"><a href="shaka.ui.AdStatisticsButton.html">shaka.ui.AdStatisticsButton</a></li><li class="access-public"><a href="shaka.ui.AdStatisticsButton.Factory.html">shaka.ui.AdStatisticsButton.Factory</a></li><li class="access-export"><a href="shaka.ui.AudioLanguageSelection.html">shaka.ui.AudioLanguageSelection</a></li><li class="access-public"><a href="shaka.ui.AudioLanguageSelection.Factory.html">shaka.ui.AudioLanguageSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.AutoPlayNextButton.html">shaka.ui.AutoPlayNextButton</a></li><li class="access-public"><a href="shaka.ui.AutoPlayNextButton.Factory.html">shaka.ui.AutoPlayNextButton.Factory</a></li><li class="access-export"><a href="shaka.ui.CaptionsSettingsGroup.html">shaka.ui.CaptionsSettingsGroup</a></li><li class="access-public"><a href="shaka.ui.CaptionsSettingsGroup.Factory.html">shaka.ui.CaptionsSettingsGroup.Factory</a></li><li class="access-export"><a href="shaka.ui.CastButton.html">shaka.ui.CastButton</a></li><li class="access-public"><a href="shaka.ui.CastButton.Factory.html">shaka.ui.CastButton.Factory</a></li><li class="access-export"><a href="shaka.ui.ChapterSelection.html">shaka.ui.ChapterSelection</a></li><li class="access-public"><a href="shaka.ui.ChapterSelection.Factory.html">shaka.ui.ChapterSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.ContentTitle.html">shaka.ui.ContentTitle</a></li><li class="access-public"><a href="shaka.ui.ContentTitle.Factory.html">shaka.ui.ContentTitle.Factory</a></li><li class="access-export"><a href="shaka.ui.ContextMenu.html">shaka.ui.ContextMenu</a></li><li class="access-export"><a href="shaka.ui.Controls.html">shaka.ui.Controls</a></li><li class="access-export"><a href="shaka.ui.CopyVideoFrameButton.html">shaka.ui.CopyVideoFrameButton</a></li><li class="access-public"><a href="shaka.ui.CopyVideoFrameButton.Factory.html">shaka.ui.CopyVideoFrameButton.Factory</a></li><li class="access-export"><a href="shaka.ui.Element.html">shaka.ui.Element</a></li><li class="access-export"><a href="shaka.ui.FastForwardButton.html">shaka.ui.FastForwardButton</a></li><li class="access-public"><a href="shaka.ui.FastForwardButton.Factory.html">shaka.ui.FastForwardButton.Factory</a></li><li class="access-export"><a href="shaka.ui.FullscreenButton.html">shaka.ui.FullscreenButton</a></li><li class="access-public"><a href="shaka.ui.FullscreenButton.Factory.html">shaka.ui.FullscreenButton.Factory</a></li><li class="access-export"><a href="shaka.ui.HiddenFastForwardButton.html">shaka.ui.HiddenFastForwardButton</a></li><li class="access-export"><a href="shaka.ui.HiddenRewindButton.html">shaka.ui.HiddenRewindButton</a></li><li class="access-export"><a href="shaka.ui.HiddenSeekButton.html">shaka.ui.HiddenSeekButton</a></li><li class="access-export"><a href="shaka.ui.Icon.html">shaka.ui.Icon</a></li><li class="access-export"><a href="shaka.ui.IconRegistry.html">shaka.ui.IconRegistry</a></li><li class="access-export"><a href="shaka.ui.Localization.html">shaka.ui.Localization</a></li><li class="access-export"><a href="shaka.ui.LoopButton.html">shaka.ui.LoopButton</a></li><li class="access-public"><a href="shaka.ui.LoopButton.Factory.html">shaka.ui.LoopButton.Factory</a></li><li class="access-public"><a href="shaka.ui.Matrix4x4.html">shaka.ui.Matrix4x4</a></li><li class="access-public"><a href="shaka.ui.MatrixQuaternion.html">shaka.ui.MatrixQuaternion</a></li><li class="access-export"><a href="shaka.ui.MediaSession.html">shaka.ui.MediaSession</a></li><li class="access-export"><a href="shaka.ui.MenuBase.html">shaka.ui.MenuBase</a></li><li class="access-export"><a href="shaka.ui.MenuGroup.html">shaka.ui.MenuGroup</a></li><li class="access-export"><a href="shaka.ui.MuteButton.html">shaka.ui.MuteButton</a></li><li class="access-public"><a href="shaka.ui.MuteButton.Factory.html">shaka.ui.MuteButton.Factory</a></li><li class="access-export"><a href="shaka.ui.MuteVolumeBar.html">shaka.ui.MuteVolumeBar</a></li><li class="access-public"><a href="shaka.ui.MuteVolumeBar.Factory.html">shaka.ui.MuteVolumeBar.Factory</a></li><li class="access-export"><a href="shaka.ui.OverflowMenu.html">shaka.ui.OverflowMenu</a></li><li class="access-public"><a href="shaka.ui.OverflowMenu.Factory.html">shaka.ui.OverflowMenu.Factory</a></li><li class="access-export"><a href="shaka.ui.Overlay.html">shaka.ui.Overlay</a></li><li class="access-export"><a href="shaka.ui.PipButton.html">shaka.ui.PipButton</a></li><li class="access-public"><a href="shaka.ui.PipButton.Factory.html">shaka.ui.PipButton.Factory</a></li><li class="access-export"><a href="shaka.ui.PlaybackRateSelection.html">shaka.ui.PlaybackRateSelection</a></li><li class="access-public"><a href="shaka.ui.PlaybackRateSelection.Factory.html">shaka.ui.PlaybackRateSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.PlayButton.html">shaka.ui.PlayButton</a></li><li class="access-public"><a href="shaka.ui.PlayButton.BufferingFactory.html">shaka.ui.PlayButton.BufferingFactory</a></li><li class="access-public"><a href="shaka.ui.PlayButton.Factory.html">shaka.ui.PlayButton.Factory</a></li><li class="access-export"><a href="shaka.ui.PresentationTimeTracker.html">shaka.ui.PresentationTimeTracker</a></li><li class="access-public"><a href="shaka.ui.PresentationTimeTracker.Factory.html">shaka.ui.PresentationTimeTracker.Factory</a></li><li class="access-export"><a href="shaka.ui.QueueButton.html">shaka.ui.QueueButton</a></li><li class="access-public"><a href="shaka.ui.QueueButton.Factory.html">shaka.ui.QueueButton.Factory</a></li><li class="access-export"><a href="shaka.ui.RangeElement.html">shaka.ui.RangeElement</a></li><li class="access-export"><a href="shaka.ui.RecenterVRButton.html">shaka.ui.RecenterVRButton</a></li><li class="access-public"><a href="shaka.ui.RecenterVRButton.Factory.html">shaka.ui.RecenterVRButton.Factory</a></li><li class="access-export"><a href="shaka.ui.RemoteButton.html">shaka.ui.RemoteButton</a></li><li class="access-public"><a href="shaka.ui.RemoteButton.Factory.html">shaka.ui.RemoteButton.Factory</a></li><li class="access-export"><a href="shaka.ui.ResolutionSelection.html">shaka.ui.ResolutionSelection</a></li><li class="access-public"><a href="shaka.ui.ResolutionSelection.Factory.html">shaka.ui.ResolutionSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.RewindButton.html">shaka.ui.RewindButton</a></li><li class="access-public"><a href="shaka.ui.RewindButton.Factory.html">shaka.ui.RewindButton.Factory</a></li><li class="access-export"><a href="shaka.ui.SaveVideoFrameButton.html">shaka.ui.SaveVideoFrameButton</a></li><li class="access-public"><a href="shaka.ui.SaveVideoFrameButton.Factory.html">shaka.ui.SaveVideoFrameButton.Factory</a></li><li class="access-export"><a href="shaka.ui.SeekBar.html">shaka.ui.SeekBar</a></li><li class="access-export"><a href="shaka.ui.SeekBar.Factory.html">shaka.ui.SeekBar.Factory</a></li><li class="access-export"><a href="shaka.ui.SeekButton.html">shaka.ui.SeekButton</a></li><li class="access-public"><a href="shaka.ui.SeekButton.SeekBackwardFactory.html">shaka.ui.SeekButton.SeekBackwardFactory</a></li><li class="access-public"><a href="shaka.ui.SeekButton.SeekForwardFactory.html">shaka.ui.SeekButton.SeekForwardFactory</a></li><li class="access-export"><a href="shaka.ui.SettingsMenu.html">shaka.ui.SettingsMenu</a></li><li class="access-export"><a href="shaka.ui.SkipAdButton.html">shaka.ui.SkipAdButton</a></li><li class="access-export"><a href="shaka.ui.SkipNextButton.html">shaka.ui.SkipNextButton</a></li><li class="access-public"><a href="shaka.ui.SkipNextButton.AlwaysFactory.html">shaka.ui.SkipNextButton.AlwaysFactory</a></li><li class="access-public"><a href="shaka.ui.SkipNextButton.Factory.html">shaka.ui.SkipNextButton.Factory</a></li><li class="access-export"><a href="shaka.ui.SkipPreviousButton.html">shaka.ui.SkipPreviousButton</a></li><li class="access-public"><a href="shaka.ui.SkipPreviousButton.AlwaysFactory.html">shaka.ui.SkipPreviousButton.AlwaysFactory</a></li><li class="access-public"><a href="shaka.ui.SkipPreviousButton.Factory.html">shaka.ui.SkipPreviousButton.Factory</a></li><li class="access-export"><a href="shaka.ui.SkipQueueButton.html">shaka.ui.SkipQueueButton</a></li><li class="access-public"><a href="shaka.ui.SkipQueueButton.SkipNextAlwaysFactory.html">shaka.ui.SkipQueueButton.SkipNextAlwaysFactory</a></li><li class="access-public"><a href="shaka.ui.SkipQueueButton.SkipNextFactory.html">shaka.ui.SkipQueueButton.SkipNextFactory</a></li><li class="access-public"><a href="shaka.ui.SkipQueueButton.SkipPreviousAlwaysFactory.html">shaka.ui.SkipQueueButton.SkipPreviousAlwaysFactory</a></li><li class="access-public"><a href="shaka.ui.SkipQueueButton.SkipPreviousFactory.html">shaka.ui.SkipQueueButton.SkipPreviousFactory</a></li><li class="access-export"><a href="shaka.ui.Spacer.html">shaka.ui.Spacer</a></li><li class="access-public"><a href="shaka.ui.Spacer.Factory.html">shaka.ui.Spacer.Factory</a></li><li class="access-export"><a href="shaka.ui.StatisticsButton.html">shaka.ui.StatisticsButton</a></li><li class="access-public"><a href="shaka.ui.StatisticsButton.Factory.html">shaka.ui.StatisticsButton.Factory</a></li><li class="access-export"><a href="shaka.ui.StatisticsButtonBase.html">shaka.ui.StatisticsButtonBase</a></li><li class="access-export"><a href="shaka.ui.TextBackgroundColor.html">shaka.ui.TextBackgroundColor</a></li><li class="access-public"><a href="shaka.ui.TextBackgroundColor.Factory.html">shaka.ui.TextBackgroundColor.Factory</a></li><li class="access-export"><a href="shaka.ui.TextBackgroundOpacity.html">shaka.ui.TextBackgroundOpacity</a></li><li class="access-public"><a href="shaka.ui.TextBackgroundOpacity.Factory.html">shaka.ui.TextBackgroundOpacity.Factory</a></li><li class="access-export"><a href="shaka.ui.TextCharacterEdgeStyle.html">shaka.ui.TextCharacterEdgeStyle</a></li><li class="access-public"><a href="shaka.ui.TextCharacterEdgeStyle.Factory.html">shaka.ui.TextCharacterEdgeStyle.Factory</a></li><li class="access-export"><a href="shaka.ui.TextColorMenu.html">shaka.ui.TextColorMenu</a></li><li class="access-export"><a href="shaka.ui.TextFontColor.html">shaka.ui.TextFontColor</a></li><li class="access-public"><a href="shaka.ui.TextFontColor.Factory.html">shaka.ui.TextFontColor.Factory</a></li><li class="access-export"><a href="shaka.ui.TextFontFamily.html">shaka.ui.TextFontFamily</a></li><li class="access-public"><a href="shaka.ui.TextFontFamily.Factory.html">shaka.ui.TextFontFamily.Factory</a></li><li class="access-export"><a href="shaka.ui.TextFontOpacity.html">shaka.ui.TextFontOpacity</a></li><li class="access-public"><a href="shaka.ui.TextFontOpacity.Factory.html">shaka.ui.TextFontOpacity.Factory</a></li><li class="access-export"><a href="shaka.ui.TextOpacityMenu.html">shaka.ui.TextOpacityMenu</a></li><li class="access-export"><a href="shaka.ui.TextPosition.html">shaka.ui.TextPosition</a></li><li class="access-public"><a href="shaka.ui.TextPosition.Factory.html">shaka.ui.TextPosition.Factory</a></li><li class="access-export"><a href="shaka.ui.TextSelection.html">shaka.ui.TextSelection</a></li><li class="access-public"><a href="shaka.ui.TextSelection.Factory.html">shaka.ui.TextSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.TextSize.html">shaka.ui.TextSize</a></li><li class="access-public"><a href="shaka.ui.TextSize.Factory.html">shaka.ui.TextSize.Factory</a></li><li class="access-export"><a href="shaka.ui.TextStyleGroup.html">shaka.ui.TextStyleGroup</a></li><li class="access-public"><a href="shaka.ui.TextStyleGroup.Factory.html">shaka.ui.TextStyleGroup.Factory</a></li><li class="access-export"><a href="shaka.ui.TextStyleMenu.html">shaka.ui.TextStyleMenu</a></li><li class="access-public"><a href="shaka.ui.TextStylePreview.html">shaka.ui.TextStylePreview</a></li><li class="access-export"><a href="shaka.ui.TextStyleResetButton.html">shaka.ui.TextStyleResetButton</a></li><li class="access-public"><a href="shaka.ui.TextStyleResetButton.Factory.html">shaka.ui.TextStyleResetButton.Factory</a></li><li class="access-export"><a href="shaka.ui.ToggleStereoscopicButton.html">shaka.ui.ToggleStereoscopicButton</a></li><li class="access-public"><a href="shaka.ui.ToggleStereoscopicButton.Factory.html">shaka.ui.ToggleStereoscopicButton.Factory</a></li><li class="access-export"><a href="shaka.ui.TrickPlayButton.html">shaka.ui.TrickPlayButton</a></li><li class="access-public"><a href="shaka.ui.TrickPlayButton.FastForwardFactory.html">shaka.ui.TrickPlayButton.FastForwardFactory</a></li><li class="access-public"><a href="shaka.ui.TrickPlayButton.RewindFactory.html">shaka.ui.TrickPlayButton.RewindFactory</a></li><li class="access-export"><a href="shaka.ui.VideoTypeSelection.html">shaka.ui.VideoTypeSelection</a></li><li class="access-public"><a href="shaka.ui.VideoTypeSelection.Factory.html">shaka.ui.VideoTypeSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.VolumeBar.html">shaka.ui.VolumeBar</a></li><li class="access-public"><a href="shaka.ui.VolumeBar.Factory.html">shaka.ui.VolumeBar.Factory</a></li><li class="access-public"><a href="shaka.ui.VRManager.html">shaka.ui.VRManager</a></li><li class="access-public"><a href="shaka.ui.VRWebgl.html">shaka.ui.VRWebgl</a></li><li class="access-export"><a href="shaka.ui.Watermark.html">shaka.ui.Watermark</a></li><li class="access-export"><a href="shaka.util.AbortableOperation.html">shaka.util.AbortableOperation</a></li><li class="access-public"><a href="shaka.util.ArrayUtils.html">shaka.util.ArrayUtils</a></li><li class="access-export"><a href="shaka.util.BufferUtils.html">shaka.util.BufferUtils</a></li><li class="access-public"><a href="shaka.util.CmcdManager.html">shaka.util.CmcdManager</a></li><li class="access-export"><a href="shaka.util.CmsdManager.html">shaka.util.CmsdManager</a></li><li class="access-export"><a href="shaka.util.ConfigUtils.html">shaka.util.ConfigUtils</a></li><li class="access-public"><a href="shaka.util.ContentSteeringManager.html">shaka.util.ContentSteeringManager</a></li><li class="access-export"><a href="shaka.util.DataViewReader.html">shaka.util.DataViewReader</a></li><li class="access-export"><a href="shaka.util.DataViewWriter.html">shaka.util.DataViewWriter</a></li><li class="access-public"><a href="shaka.util.Destroyer.html">shaka.util.Destroyer</a></li><li class="access-export"><a href="shaka.util.Dom.html">shaka.util.Dom</a></li><li class="access-public"><a href="shaka.util.EbmlParser.html">shaka.util.EbmlParser</a></li><li class="access-export"><a href="shaka.util.Error.html">shaka.util.Error</a></li><li class="access-export"><a href="shaka.util.EventManager.html">shaka.util.EventManager</a></li><li class="access-private"><a href="shaka.util.EventManager.Binding_.html">shaka.util.EventManager.Binding_</a></li><li class="access-export"><a href="shaka.util.ExpGolomb.html">shaka.util.ExpGolomb</a></li><li class="access-export"><a href="shaka.util.FakeEvent.html">shaka.util.FakeEvent</a></li><li class="access-export"><a href="shaka.util.FakeEventTarget.html">shaka.util.FakeEventTarget</a></li><li class="access-public"><a href="shaka.util.Functional.html">shaka.util.Functional</a></li><li class="access-public"><a href="shaka.util.Iterables.html">shaka.util.Iterables</a></li><li class="access-export"><a href="shaka.util.LanguageUtils.html">shaka.util.LanguageUtils</a></li><li class="access-public"><a href="shaka.util.Lazy.html">shaka.util.Lazy</a></li><li class="access-public"><a href="shaka.util.ManifestParserUtils.html">shaka.util.ManifestParserUtils</a></li><li class="access-public"><a href="shaka.util.MapUtils.html">shaka.util.MapUtils</a></li><li class="access-export"><a href="shaka.util.MimeUtils.html">shaka.util.MimeUtils</a></li><li class="access-public"><a href="shaka.util.Mp4Generator.html">shaka.util.Mp4Generator</a></li><li class="access-export"><a href="shaka.util.Mp4Parser.html">shaka.util.Mp4Parser</a></li><li class="access-public"><a href="shaka.util.MultiMap.html">shaka.util.MultiMap</a></li><li class="access-public"><a href="shaka.util.Mutex.html">shaka.util.Mutex</a></li><li class="access-export"><a href="shaka.util.ObjectUtils.html">shaka.util.ObjectUtils</a></li><li class="access-public"><a href="shaka.util.Obu.html">shaka.util.Obu</a></li><li class="access-public"><a href="shaka.util.OperationManager.html">shaka.util.OperationManager</a></li><li class="access-export"><a href="shaka.util.PeriodCombiner.html">shaka.util.PeriodCombiner</a></li><li class="access-export"><a href="shaka.util.PlayerConfiguration.html">shaka.util.PlayerConfiguration</a></li><li class="access-public"><a href="shaka.util.Pssh.html">shaka.util.Pssh</a></li><li class="access-public"><a href="shaka.util.Scte35.html">shaka.util.Scte35</a></li><li class="access-public"><a href="shaka.util.StateHistory.html">shaka.util.StateHistory</a></li><li class="access-public"><a href="shaka.util.Stats.html">shaka.util.Stats</a></li><li class="access-export"><a href="shaka.util.StreamUtils.html">shaka.util.StreamUtils</a></li><li class="access-export"><a href="shaka.util.StringUtils.html">shaka.util.StringUtils</a></li><li class="access-public"><a href="shaka.util.SwitchHistory.html">shaka.util.SwitchHistory</a></li><li class="access-public"><a href="shaka.util.TextParser.html">shaka.util.TextParser</a></li><li class="access-export"><a href="shaka.util.Timer.html">shaka.util.Timer</a></li><li class="access-export"><a href="shaka.util.TsParser.html">shaka.util.TsParser</a></li><li class="access-public"><a href="shaka.util.TXml.html">shaka.util.TXml</a></li><li class="access-export"><a href="shaka.util.Uint8ArrayUtils.html">shaka.util.Uint8ArrayUtils</a></li><li class="access-public"><a href="shaka.util.VideoFrameCallbackHandler.html">shaka.util.VideoFrameCallbackHandler</a></li><li class="access-public"><a href="shaka.util.WebmGenerator.html">shaka.util.WebmGenerator</a></li><li class="access-public"><a href="shaka.util-shaka.util.EbmlElement.html">shaka.util~shaka.util.EbmlElement</a></li></ul><h3>Enums</h3><ul><li class="access-public"><a href="shaka.cea.CeaUtils.CodecFamily.html">shaka.cea.CeaUtils.CodecFamily</a></li><li class="access-export"><a href="shaka.config.CharacterEdgeStyle.html">shaka.config.CharacterEdgeStyle</a></li><li class="access-export"><a href="shaka.config.CodecSwitchingStrategy.html">shaka.config.CodecSwitchingStrategy</a></li><li class="access-export"><a href="shaka.config.CrossBoundaryStrategy.html">shaka.config.CrossBoundaryStrategy</a></li><li class="access-export"><a href="shaka.config.FontFamily.html">shaka.config.FontFamily</a></li><li class="access-export"><a href="shaka.config.MsfVersion.html">shaka.config.MsfVersion</a></li><li class="access-export"><a href="shaka.config.PositionArea.html">shaka.config.PositionArea</a></li><li class="access-export"><a href="shaka.config.RepeatMode.html">shaka.config.RepeatMode</a></li><li class="access-public"><a href="shaka.hls.PlaylistType.html">shaka.hls.PlaylistType</a></li><li class="access-public"><a href="shaka.mkv.BlockAddType.html">shaka.mkv.BlockAddType</a></li><li class="access-public"><a href="shaka.mkv.BlockFlag.html">shaka.mkv.BlockFlag</a></li><li class="access-public"><a href="shaka.mkv.CodecId.html">shaka.mkv.CodecId</a></li><li class="access-public"><a href="shaka.mkv.ContentCompression.html">shaka.mkv.ContentCompression</a></li><li class="access-public"><a href="shaka.mkv.ElementId.html">shaka.mkv.ElementId</a></li><li class="access-public"><a href="shaka.mkv.Lacing.html">shaka.mkv.Lacing</a></li><li class="access-public"><a href="shaka.mkv.TrackType.html">shaka.mkv.TrackType</a></li><li class="access-public"><a href="shaka.msf.draft18.FetchType.html">shaka.msf.draft18.FetchType</a></li><li class="access-public"><a href="shaka.msf.draft18.MessageType.html">shaka.msf.draft18.MessageType</a></li><li class="access-public"><a href="shaka.msf.draft18.MessageTypeId.html">shaka.msf.draft18.MessageTypeId</a></li><li class="access-public"><a href="shaka.msf.draft18.StreamType.html">shaka.msf.draft18.StreamType</a></li><li class="access-public"><a href="shaka.msf.Utils.SetupOption.html">shaka.msf.Utils.SetupOption</a></li><li class="access-public"><a href="shaka.util.MediaElementEvent.html">shaka.util.MediaElementEvent</a></li></ul><h3>Interfaces</h3><ul><li class="access-public"><a href="shaka.ads.InterstitialAdSession.Tracker.html">shaka.ads.InterstitialAdSession.Tracker</a></li><li class="access-public"><a href="shaka.device.IDevice.html">shaka.device.IDevice</a></li><li class="access-export"><a href="shaka.extern.AbrManager.html">shaka.extern.AbrManager</a></li><li class="access-export"><a href="shaka.extern.AdaptationSetCriteria.html">shaka.extern.AdaptationSetCriteria</a></li><li class="access-public"><a href="shaka.extern.EmeSessionStorageCell.html">shaka.extern.EmeSessionStorageCell</a></li><li class="access-export"><a href="shaka.extern.Error.html">shaka.extern.Error</a></li><li class="access-export"><a href="shaka.extern.IAbortableOperation.html">shaka.extern.IAbortableOperation</a></li><li class="access-export"><a href="shaka.extern.IAd.html">shaka.extern.IAd</a></li><li class="access-export"><a href="shaka.extern.IAdManager.html">shaka.extern.IAdManager</a></li><li class="access-export"><a href="shaka.extern.ICaptionDecoder.html">shaka.extern.ICaptionDecoder</a></li><li class="access-export"><a href="shaka.extern.ICeaParser.html">shaka.extern.ICeaParser</a></li><li class="access-export"><a href="shaka.extern.IQueueManager.html">shaka.extern.IQueueManager</a></li><li class="access-export"><a href="shaka.extern.IUIElement.html">shaka.extern.IUIElement</a></li><li class="access-export"><a href="shaka.extern.IUIElement.Factory.html">shaka.extern.IUIElement.Factory</a></li><li class="access-export"><a href="shaka.extern.IUIMenuGroup.html">shaka.extern.IUIMenuGroup</a></li><li class="access-export"><a href="shaka.extern.IUIRangeElement.html">shaka.extern.IUIRangeElement</a></li><li class="access-export"><a href="shaka.extern.IUISeekBar.html">shaka.extern.IUISeekBar</a></li><li class="access-export"><a href="shaka.extern.IUISeekBar.Factory.html">shaka.extern.IUISeekBar.Factory</a></li><li class="access-export"><a href="shaka.extern.IUISettingsMenu.html">shaka.extern.IUISettingsMenu</a></li><li class="access-export"><a href="shaka.extern.ManifestParser.html">shaka.extern.ManifestParser</a></li><li class="access-export"><a href="shaka.extern.MetadataParser.html">shaka.extern.MetadataParser</a></li><li class="access-export"><a href="shaka.extern.MsfCodec.html">shaka.extern.MsfCodec</a></li><li class="access-export"><a href="shaka.extern.MsfDialect.html">shaka.extern.MsfDialect</a></li><li class="access-export"><a href="shaka.extern.MsfPackaging.html">shaka.extern.MsfPackaging</a></li><li class="access-export"><a href="shaka.extern.MsfSegmenter.html">shaka.extern.MsfSegmenter</a></li><li class="access-export"><a href="shaka.extern.MsfSession.html">shaka.extern.MsfSession</a></li><li class="access-export"><a href="shaka.extern.SegmentIndex.html">shaka.extern.SegmentIndex</a></li><li class="access-public"><a href="shaka.extern.StorageCell.html">shaka.extern.StorageCell</a></li><li class="access-public"><a href="shaka.extern.StorageMechanism.html">shaka.extern.StorageMechanism</a></li><li class="access-export"><a href="shaka.extern.TextDisplayer.html">shaka.extern.TextDisplayer</a></li><li class="access-export"><a href="shaka.extern.TextParser.html">shaka.extern.TextParser</a></li><li class="access-export"><a href="shaka.extern.Transmuxer.html">shaka.extern.Transmuxer</a></li><li class="access-public"><a href="shaka.media.IPlayheadObserver.html">shaka.media.IPlayheadObserver</a></li><li class="access-public"><a href="shaka.media.Playhead.html">shaka.media.Playhead</a></li><li class="access-public"><a href="shaka.media.StallDetector.Implementation.html">shaka.media.StallDetector.Implementation</a></li><li class="access-export"><a href="shaka.util.IDestroyable.html">shaka.util.IDestroyable</a></li><li class="access-export"><a href="shaka.util.IReleasable.html">shaka.util.IReleasable</a></li><li class="access-public"><a href="shaka.util.SegmentGenerator.html">shaka.util.SegmentGenerator</a></li></ul><h3>Events</h3><ul><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdBufferingEvent">shaka.ads.AdManager.AdBufferingEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdClickedEvent">shaka.ads.AdManager.AdClickedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdClickEvent">shaka.ads.AdManager.AdClickEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdClosedEvent">shaka.ads.AdManager.AdClosedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdCompleteEvent">shaka.ads.AdManager.AdCompleteEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdContentPauseRequestedEvent">shaka.ads.AdManager.AdContentPauseRequestedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdContentResumeRequestedEvent">shaka.ads.AdManager.AdContentResumeRequestedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdCuePointsChangedEvent">shaka.ads.AdManager.AdCuePointsChangedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdDurationChangedEvent">shaka.ads.AdManager.AdDurationChangedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdFirstQuartileEvent">shaka.ads.AdManager.AdFirstQuartileEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdImpressionEvent">shaka.ads.AdManager.AdImpressionEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdInteractionEvent">shaka.ads.AdManager.AdInteractionEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdLinearChangedEvent">shaka.ads.AdManager.AdLinearChangedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdLoadedEvent">shaka.ads.AdManager.AdLoadedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdMetadataEvent">shaka.ads.AdManager.AdMetadataEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdMidpointEvent">shaka.ads.AdManager.AdMidpointEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdMutedEvent">shaka.ads.AdManager.AdMutedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdPausedEvent">shaka.ads.AdManager.AdPausedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdPlayingEvent">shaka.ads.AdManager.AdPlayingEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdProgressEvent">shaka.ads.AdManager.AdProgressEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdRecoverableErrorEvent">shaka.ads.AdManager.AdRecoverableErrorEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdResumedEvent">shaka.ads.AdManager.AdResumedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdSkippedEvent">shaka.ads.AdManager.AdSkippedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdSkipStateChangedEvent">shaka.ads.AdManager.AdSkipStateChangedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdsLoadedEvent">shaka.ads.AdManager.AdsLoadedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdStartedEvent">shaka.ads.AdManager.AdStartedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdStoppedEvent">shaka.ads.AdManager.AdStoppedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdThirdQuartileEvent">shaka.ads.AdManager.AdThirdQuartileEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdVolumeChangedEvent">shaka.ads.AdManager.AdVolumeChangedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AllAdsCompletedEvent">shaka.ads.AdManager.AllAdsCompletedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:AdBreakEndedEvent">shaka.ads.AdManager#AdBreakEndedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:AdBreakReadyEvent">shaka.ads.AdManager#AdBreakReadyEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:AdBreakStartedEvent">shaka.ads.AdManager#AdBreakStartedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:AdInterstitialPreloadedEvent">shaka.ads.AdManager#AdInterstitialPreloadedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:AdInterstitialPreloadEvent">shaka.ads.AdManager#AdInterstitialPreloadEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:ImaAdManagerLoadedEvent">shaka.ads.AdManager#ImaAdManagerLoadedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:ImaStreamManagerLoadedEvent">shaka.ads.AdManager#ImaStreamManagerLoadedEvent</a></li><li class="access-export"><a href="shaka.ads.Utils.html#.event:AD_ERROR">shaka.ads.Utils.AD_ERROR</a></li><li class="access-export"><a href="shaka.cast.CastProxy.html#.event:CastStatusChangedEvent">shaka.cast.CastProxy.CastStatusChangedEvent</a></li><li class="access-export"><a href="shaka.net.NetworkingEngine.html#.event:RetryEvent">shaka.net.NetworkingEngine.RetryEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:AbrStatusChangedEvent">shaka.Player.AbrStatusChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:AdaptationEvent">shaka.Player.AdaptationEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:AudioTrackChangedEvent">shaka.Player.AudioTrackChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:AudioTracksChangedEvent">shaka.Player.AudioTracksChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:BoundaryCrossedEvent">shaka.Player.BoundaryCrossedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:BufferAppending">shaka.Player.BufferAppending</a></li><li class="access-export"><a href="shaka.Player.html#.event:BufferingEvent">shaka.Player.BufferingEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:CanUpdateStartTimeEvent">shaka.Player.CanUpdateStartTimeEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Complete">shaka.Player.Complete</a></li><li class="access-export"><a href="shaka.Player.html#.event:ConfigurationChangedEvent">shaka.Player.ConfigurationChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:DownloadCompleted">shaka.Player.DownloadCompleted</a></li><li class="access-export"><a href="shaka.Player.html#.event:DownloadFailed">shaka.Player.DownloadFailed</a></li><li class="access-export"><a href="shaka.Player.html#.event:DownloadHeadersReceived">shaka.Player.DownloadHeadersReceived</a></li><li class="access-export"><a href="shaka.Player.html#.event:DrmSessionUpdateEvent">shaka.Player.DrmSessionUpdateEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:EmsgEvent">shaka.Player.EmsgEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ErrorEvent">shaka.Player.ErrorEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ExpirationUpdatedEvent">shaka.Player.ExpirationUpdatedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:FirstQuartile">shaka.Player.FirstQuartile</a></li><li class="access-export"><a href="shaka.Player.html#.event:GapJumpedEvent">shaka.Player.GapJumpedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:KeyStatusChanged">shaka.Player.KeyStatusChanged</a></li><li class="access-export"><a href="shaka.Player.html#.event:LicenseRenewalEvent">shaka.Player.LicenseRenewalEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:LoadedEvent">shaka.Player.LoadedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:LoadingEvent">shaka.Player.LoadingEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ManifestParsedEvent">shaka.Player.ManifestParsedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ManifestUpdatedEvent">shaka.Player.ManifestUpdatedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:MediaQualityChangedEvent">shaka.Player.MediaQualityChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:MediaSourceRecoveredEvent">shaka.Player.MediaSourceRecoveredEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:MetadataAddedEvent">shaka.Player.MetadataAddedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:MetadataEvent">shaka.Player.MetadataEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Midpoint">shaka.Player.Midpoint</a></li><li class="access-export"><a href="shaka.Player.html#.event:NoSpatialVideoInfoEvent">shaka.Player.NoSpatialVideoInfoEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ProducerReferenceTimeEvent">shaka.Player.ProducerReferenceTimeEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ProgramInformationEvent">shaka.Player.ProgramInformationEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:RateChangeEvent">shaka.Player.RateChangeEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Scte35AddedEvent">shaka.Player.Scte35AddedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Scte35EnterEvent">shaka.Player.Scte35EnterEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Scte35ExitEvent">shaka.Player.Scte35ExitEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:SegmentAppended">shaka.Player.SegmentAppended</a></li><li class="access-export"><a href="shaka.Player.html#.event:SessionDataEvent">shaka.Player.SessionDataEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:SpatialVideoInfoEvent">shaka.Player.SpatialVideoInfoEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:StallDetectedEvent">shaka.Player.StallDetectedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Started">shaka.Player.Started</a></li><li class="access-export"><a href="shaka.Player.html#.event:StateChanged">shaka.Player.StateChanged</a></li><li class="access-export"><a href="shaka.Player.html#.event:StateChangeEvent">shaka.Player.StateChangeEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:StreamingEvent">shaka.Player.StreamingEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:TextChangedEvent">shaka.Player.TextChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ThirdQuartile">shaka.Player.ThirdQuartile</a></li><li class="access-export"><a href="shaka.Player.html#.event:TimelineChangedEvent">shaka.Player.TimelineChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:TimelineRegionAddedEvent">shaka.Player.TimelineRegionAddedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:TimelineRegionEnterEvent">shaka.Player.TimelineRegionEnterEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:TimelineRegionExitEvent">shaka.Player.TimelineRegionExitEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:TracksChangedEvent">shaka.Player.TracksChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:UnloadingEvent">shaka.Player.UnloadingEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:VariantChangedEvent">shaka.Player.VariantChangedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:CaptionSelectionUpdatedEvent">shaka.ui.Controls.CaptionSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:CastStatusChangedEvent">shaka.ui.Controls.CastStatusChangedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:ChaptersUpdatedEvent">shaka.ui.Controls.ChaptersUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:ErrorEvent">shaka.ui.Controls.ErrorEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:LanguageSelectionUpdatedEvent">shaka.ui.Controls.LanguageSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:ResolutionSelectionUpdatedEvent">shaka.ui.Controls.ResolutionSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:SubMenuCloseEvent">shaka.ui.Controls.SubMenuCloseEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:SubMenuOpenEvent">shaka.ui.Controls.SubMenuOpenEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:TimeAndSeekRangeUpdatedEvent">shaka.ui.Controls.TimeAndSeekRangeUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:UIUpdatedEvent">shaka.ui.Controls.UIUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:CaptionSelectionUpdatedEvent">shaka.ui.Controls#CaptionSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:CastStatusChangedEvent">shaka.ui.Controls#CastStatusChangedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:ChaptersUpdatedEvent">shaka.ui.Controls#ChaptersUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:ErrorEvent">shaka.ui.Controls#ErrorEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:LanguageSelectionUpdatedEvent">shaka.ui.Controls#LanguageSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:ResolutionSelectionUpdatedEvent">shaka.ui.Controls#ResolutionSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:SubMenuOpenEvent">shaka.ui.Controls#SubMenuOpenEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:TimeAndSeekRangeUpdatedEvent">shaka.ui.Controls#TimeAndSeekRangeUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:UIUpdatedEvent">shaka.ui.Controls#UIUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:VRStatusChangedEvent">shaka.ui.Controls#VRStatusChangedEvent</a></li><li class="access-export"><a href="shaka.ui.Localization.html#.event:LocaleChangedEvent">shaka.ui.Localization.LocaleChangedEvent</a></li><li class="access-export"><a href="shaka.ui.Localization.html#.event:MissingLocalizationsEvent">shaka.ui.Localization.MissingLocalizationsEvent</a></li><li class="access-export"><a href="shaka.ui.Localization.html#.event:UnknownLocalesEvent">shaka.ui.Localization.UnknownLocalesEvent</a></li></ul>
+    <h2><a href="index.html">Home</a></h2><h3>Tutorials</h3><ul><li class=""><a href="tutorial-welcome.html">Welcome to Shaka Player</a></li><li class=""><a href="tutorial-basic-usage.html">Basic Usage</a></li><li class=""><a href="tutorial-debugging.html">Debugging</a></li><li class=""><a href="tutorial-config_.html">Configuration</a></li><li class=""><a href="tutorial-network-and-buffering-config.html">Network and Buffering Configuration</a></li><li class=""><a href="tutorial-drm-config.html">DRM Configuration</a></li><li class=""><a href="tutorial-license-server-auth.html">License Server Authentication</a></li><li class=""><a href="tutorial-license-wrapping.html">License Wrapping</a></li><li class=""><a href="tutorial-moq.html">MoQ</a></li><li class=""><a href="tutorial-preload.html">Preloading</a></li><li class=""><a href="tutorial-scte35.html">SCTE-35 Messages</a></li><li class=""><a href="tutorial-transmuxing-in-worker.html">Transmuxing in Worker</a></li><li class=""><a href="tutorial-ui.html">UI Library</a></li><li class=""><a href="tutorial-ui-customization.html">Configuring the UI</a></li><li class=""><a href="tutorial-text-displayer.html">Configuring text displayer</a></li><li class=""><a href="tutorial-screen-resolution-detection.html">Screen resolution detection</a></li><li class=""><a href="tutorial-errors.html">Error Handling</a></li><li class=""><a href="tutorial-a11y.html">Creating accessible buttons</a></li><li class=""><a href="tutorial-ad_monetization.html">Monetization with Ads</a></li><li class=""><a href="tutorial-plugins.html">Plugins and Customizing the Build</a></li><li class=""><a href="tutorial-manifest-parser.html">Manifest Parser Plugins</a></li><li class=""><a href="tutorial-architecture.html">Architecture Diagrams</a></li><li class=""><a href="tutorial-service-worker.html">Service Worker Caching</a></li><li class=""><a href="tutorial-offline.html">Offline Storage and Playback</a></li><li class=""><a href="tutorial-widevine-service-certs.html">Widevine Service Certificates</a></li><li class=""><a href="tutorial-fairplay.html">FairPlay support</a></li><li class=""><a href="tutorial-application-level-redirects.html">Application-Level Redirects</a></li><li class=""><a href="tutorial-blob-url.html">Blob URL</a></li><li class=""><a href="tutorial-selenium-grid-config.html">Selenium Grid Config</a></li><li class=""><a href="tutorial-faq.html">Frequently Asked Questions</a></li><li class=""><a href="tutorial-upgrade.html">Upgrade Guide</a></li><li class=""><a href="tutorial-upgrade-manifest.html">ManifestParser Upgrade Guide</a></li><li class=""><a href="tutorial-lcevc.html">LCEVC Quick Start</a></li><li class=""><a href="tutorial-preselection.html">DASH Preselections (Next Generation Audio)</a></li><li class=""><a href="tutorial-accessibility.html">Accessibility</a></li><li class=""><a href="tutorial-queue-manager.html">QueueManager</a></li></ul><h3>Classes</h3><ul><li class="access-public"><a href="goog.asserts.html">goog.asserts</a></li><li class="access-public"><a href="shaka.html">shaka</a></li><li class="access-public"><a href="shaka.abr.Ewma.html">shaka.abr.Ewma</a></li><li class="access-public"><a href="shaka.abr.EwmaBandwidthEstimator.html">shaka.abr.EwmaBandwidthEstimator</a></li><li class="access-export"><a href="shaka.abr.SimpleAbrManager.html">shaka.abr.SimpleAbrManager</a></li><li class="access-export"><a href="shaka.ads.AbstractAd.html">shaka.ads.AbstractAd</a></li><li class="access-export"><a href="shaka.ads.AdManager.html">shaka.ads.AdManager</a></li><li class="access-public"><a href="shaka.ads.AdsStats.html">shaka.ads.AdsStats</a></li><li class="access-export"><a href="shaka.ads.ClientSideAd.html">shaka.ads.ClientSideAd</a></li><li class="access-public"><a href="shaka.ads.ClientSideAdManager.html">shaka.ads.ClientSideAdManager</a></li><li class="access-public"><a href="shaka.ads.DashInterstitialParser.html">shaka.ads.DashInterstitialParser</a></li><li class="access-public"><a href="shaka.ads.HlsInterstitialParser.html">shaka.ads.HlsInterstitialParser</a></li><li class="access-export"><a href="shaka.ads.InterstitialAd.html">shaka.ads.InterstitialAd</a></li><li class="access-public"><a href="shaka.ads.InterstitialAdManager.html">shaka.ads.InterstitialAdManager</a></li><li class="access-public"><a href="shaka.ads.InterstitialAdSession.html">shaka.ads.InterstitialAdSession</a></li><li class="access-public"><a href="shaka.ads.InterstitialConcurrentPresentation.html">shaka.ads.InterstitialConcurrentPresentation</a></li><li class="access-public"><a href="shaka.ads.InterstitialMediaAsset.html">shaka.ads.InterstitialMediaAsset</a></li><li class="access-public"><a href="shaka.ads.InterstitialPreloadTask.html">shaka.ads.InterstitialPreloadTask</a></li><li class="access-export"><a href="shaka.ads.InterstitialStaticAd.html">shaka.ads.InterstitialStaticAd</a></li><li class="access-public"><a href="shaka.ads.InterstitialTracker.html">shaka.ads.InterstitialTracker</a></li><li class="access-public"><a href="shaka.ads.LayoutRenderer.html">shaka.ads.LayoutRenderer</a></li><li class="access-export"><a href="shaka.ads.MediaTailorAd.html">shaka.ads.MediaTailorAd</a></li><li class="access-public"><a href="shaka.ads.MediaTailorAdManager.html">shaka.ads.MediaTailorAdManager</a></li><li class="access-public"><a href="shaka.ads.PresentationSelector.html">shaka.ads.PresentationSelector</a></li><li class="access-public"><a href="shaka.ads.PublicInterstitial.html">shaka.ads.PublicInterstitial</a></li><li class="access-export"><a href="shaka.ads.ServerSideAd.html">shaka.ads.ServerSideAd</a></li><li class="access-public"><a href="shaka.ads.ServerSideAdManager.html">shaka.ads.ServerSideAdManager</a></li><li class="access-public"><a href="shaka.ads.SvtaInterstitialParser.html">shaka.ads.SvtaInterstitialParser</a></li><li class="access-public"><a href="shaka.ads.SvtaInterstitialTracker.html">shaka.ads.SvtaInterstitialTracker</a></li><li class="access-public"><a href="shaka.ads.SvtaInterstitialTracker.SlotTracker.html">shaka.ads.SvtaInterstitialTracker.SlotTracker</a></li><li class="access-export"><a href="shaka.ads.Utils.html">shaka.ads.Utils</a></li><li class="access-public"><a href="shaka.ads.VastInterstitialParser.html">shaka.ads.VastInterstitialParser</a></li><li class="access-export"><a href="shaka.cast.CastProxy.html">shaka.cast.CastProxy</a></li><li class="access-export"><a href="shaka.cast.CastReceiver.html">shaka.cast.CastReceiver</a></li><li class="access-public"><a href="shaka.cast.CastSender.html">shaka.cast.CastSender</a></li><li class="access-public"><a href="shaka.cast.CastUtils.html">shaka.cast.CastUtils</a></li><li class="access-public"><a href="shaka.cea.Cea608DataChannel.html">shaka.cea.Cea608DataChannel</a></li><li class="access-public"><a href="shaka.cea.Cea608Memory.html">shaka.cea.Cea608Memory</a></li><li class="access-public"><a href="shaka.cea.Cea708Service.html">shaka.cea.Cea708Service</a></li><li class="access-public"><a href="shaka.cea.Cea708Window.html">shaka.cea.Cea708Window</a></li><li class="access-export"><a href="shaka.cea.CeaDecoder.html">shaka.cea.CeaDecoder</a></li><li class="access-public"><a href="shaka.cea.CeaUtils-shaka.cea.CeaUtils.StyledChar.html">shaka.cea.CeaUtils~shaka.cea.CeaUtils.StyledChar</a></li><li class="access-public"><a href="shaka.cea.DtvccPacketBuilder.html">shaka.cea.DtvccPacketBuilder</a></li><li class="access-public"><a href="shaka.cea.DummyCaptionDecoder.html">shaka.cea.DummyCaptionDecoder</a></li><li class="access-public"><a href="shaka.cea.DummyCeaParser.html">shaka.cea.DummyCeaParser</a></li><li class="access-export"><a href="shaka.cea.Mp4CeaParser.html">shaka.cea.Mp4CeaParser</a></li><li class="access-public"><a href="shaka.cea.SeiProcessor.html">shaka.cea.SeiProcessor</a></li><li class="access-export"><a href="shaka.cea.TsCeaParser.html">shaka.cea.TsCeaParser</a></li><li class="access-public"><a href="shaka.cea-shaka.cea.DtvccPacket.html">shaka.cea~shaka.cea.DtvccPacket</a></li><li class="access-public"><a href="shaka.codec.AAC.html">shaka.codec.AAC</a></li><li class="access-public"><a href="shaka.codec.Ac3.html">shaka.codec.Ac3</a></li><li class="access-public"><a href="shaka.codec.ADTS.html">shaka.codec.ADTS</a></li><li class="access-public"><a href="shaka.codec.AV1.html">shaka.codec.AV1</a></li><li class="access-public"><a href="shaka.codec.DolbyVision.html">shaka.codec.DolbyVision</a></li><li class="access-public"><a href="shaka.codec.Ec3.html">shaka.codec.Ec3</a></li><li class="access-public"><a href="shaka.codec.Flac.html">shaka.codec.Flac</a></li><li class="access-public"><a href="shaka.codec.H264.html">shaka.codec.H264</a></li><li class="access-public"><a href="shaka.codec.H265.html">shaka.codec.H265</a></li><li class="access-public"><a href="shaka.codec.MpegAudio.html">shaka.codec.MpegAudio</a></li><li class="access-public"><a href="shaka.codec.Opus.html">shaka.codec.Opus</a></li><li class="access-public"><a href="shaka.codec.Vorbis.html">shaka.codec.Vorbis</a></li><li class="access-public"><a href="shaka.codec.VP9.html">shaka.codec.VP9</a></li><li class="access-public"><a href="shaka.dash.ContentProtection.html">shaka.dash.ContentProtection</a></li><li class="access-export"><a href="shaka.dash.DashParser.html">shaka.dash.DashParser</a></li><li class="access-public"><a href="shaka.dash.MpdUtils.html">shaka.dash.MpdUtils</a></li><li class="access-public"><a href="shaka.dash.SegmentBase.html">shaka.dash.SegmentBase</a></li><li class="access-public"><a href="shaka.dash.SegmentList.html">shaka.dash.SegmentList</a></li><li class="access-public"><a href="shaka.dash.SegmentTemplate.html">shaka.dash.SegmentTemplate</a></li><li class="access-private"><a href="shaka.dash.SegmentTemplate.FixedDurationSegmentIndex_.html">shaka.dash.SegmentTemplate.FixedDurationSegmentIndex_</a></li><li class="access-public"><a href="shaka.dash.ServiceDescriptionParser.html">shaka.dash.ServiceDescriptionParser</a></li><li class="access-public"><a href="shaka.dash.TimelineSegmentIndex.html">shaka.dash.TimelineSegmentIndex</a></li><li class="access-public"><a href="shaka.Deprecate.html">shaka.Deprecate</a></li><li class="access-public"><a href="shaka.deprecate.Enforcer.html">shaka.deprecate.Enforcer</a></li><li class="access-public"><a href="shaka.deprecate.Version.html">shaka.deprecate.Version</a></li><li class="access-public"><a href="shaka.device.AbstractDevice.html">shaka.device.AbstractDevice</a></li><li class="access-public"><a href="shaka.device.AppleBrowser.html">shaka.device.AppleBrowser</a></li><li class="access-public"><a href="shaka.device.Chromecast.html">shaka.device.Chromecast</a></li><li class="access-public"><a href="shaka.device.DefaultBrowser.html">shaka.device.DefaultBrowser</a></li><li class="access-public"><a href="shaka.device.Hisense.html">shaka.device.Hisense</a></li><li class="access-public"><a href="shaka.device.PlayStation.html">shaka.device.PlayStation</a></li><li class="access-public"><a href="shaka.device.TitanOS.html">shaka.device.TitanOS</a></li><li class="access-public"><a href="shaka.device.TiVoOS.html">shaka.device.TiVoOS</a></li><li class="access-public"><a href="shaka.device.Tizen.html">shaka.device.Tizen</a></li><li class="access-public"><a href="shaka.device.Vizio.html">shaka.device.Vizio</a></li><li class="access-public"><a href="shaka.device.WebKitSTB.html">shaka.device.WebKitSTB</a></li><li class="access-public"><a href="shaka.device.WebOS.html">shaka.device.WebOS</a></li><li class="access-public"><a href="shaka.device.Xbox.html">shaka.device.Xbox</a></li><li class="access-public"><a href="shaka.drm.DrmEngine.html">shaka.drm.DrmEngine</a></li><li class="access-export"><a href="shaka.drm.FairPlay.html">shaka.drm.FairPlay</a></li><li class="access-public"><a href="shaka.drm.PlayReady.html">shaka.drm.PlayReady</a></li><li class="access-public"><a href="shaka.drm.SessionLocator.html">shaka.drm.SessionLocator</a></li><li class="access-public"><a href="shaka.extern.html">shaka.extern</a></li><li class="access-public"><a href="shaka.hls.Attribute.html">shaka.hls.Attribute</a></li><li class="access-export"><a href="shaka.hls.HlsParser.html">shaka.hls.HlsParser</a></li><li class="access-public"><a href="shaka.hls.ManifestTextParser.html">shaka.hls.ManifestTextParser</a></li><li class="access-public"><a href="shaka.hls.Playlist.html">shaka.hls.Playlist</a></li><li class="access-public"><a href="shaka.hls.Segment.html">shaka.hls.Segment</a></li><li class="access-public"><a href="shaka.hls.Tag.html">shaka.hls.Tag</a></li><li class="access-export"><a href="shaka.lcevc.Dec.html">shaka.lcevc.Dec</a></li><li class="access-export"><a href="shaka.log.html">shaka.log</a></li><li class="access-export"><a href="shaka.media.AdaptationSet.html">shaka.media.AdaptationSet</a></li><li class="access-public"><a href="shaka.media.BufferingObserver.html">shaka.media.BufferingObserver</a></li><li class="access-public"><a href="shaka.media.Capabilities.html">shaka.media.Capabilities</a></li><li class="access-public"><a href="shaka.media.ClearKeyWebCryptoDecryptor.html">shaka.media.ClearKeyWebCryptoDecryptor</a></li><li class="access-export"><a href="shaka.media.ClosedCaptionParser.html">shaka.media.ClosedCaptionParser</a></li><li class="access-public"><a href="shaka.media.ContentWorkarounds.html">shaka.media.ContentWorkarounds</a></li><li class="access-public"><a href="shaka.media.GapJumpingController.html">shaka.media.GapJumpingController</a></li><li class="access-export"><a href="shaka.media.InitSegmentReference.html">shaka.media.InitSegmentReference</a></li><li class="access-public"><a href="shaka.media.ManifestFilterer.html">shaka.media.ManifestFilterer</a></li><li class="access-export"><a href="shaka.media.ManifestParser.html">shaka.media.ManifestParser</a></li><li class="access-public"><a href="shaka.media.MediaSourceEngine.html">shaka.media.MediaSourceEngine</a></li><li class="access-public"><a href="shaka.media.MediaSourcePlayhead.html">shaka.media.MediaSourcePlayhead</a></li><li class="access-export"><a href="shaka.media.MetaSegmentIndex.html">shaka.media.MetaSegmentIndex</a></li><li class="access-public"><a href="shaka.media.PlayheadObserverManager.html">shaka.media.PlayheadObserverManager</a></li><li class="access-public"><a href="shaka.media.PlayRateController.html">shaka.media.PlayRateController</a></li><li class="access-public"><a href="shaka.media.PreferenceBasedCriteria.html">shaka.media.PreferenceBasedCriteria</a></li><li class="access-export"><a href="shaka.media.PreloadManager.html">shaka.media.PreloadManager</a></li><li class="access-export"><a href="shaka.media.PresentationTimeline.html">shaka.media.PresentationTimeline</a></li><li class="access-public"><a href="shaka.media.ProgramDateTimeObserver.html">shaka.media.ProgramDateTimeObserver</a></li><li class="access-public"><a href="shaka.media.QualityObserver.html">shaka.media.QualityObserver</a></li><li class="access-public"><a href="shaka.media.RegionObserver.html">shaka.media.RegionObserver</a></li><li class="access-public"><a href="shaka.media.RegionTimeline.html">shaka.media.RegionTimeline</a></li><li class="access-export"><a href="shaka.media.SegmentIndex.html">shaka.media.SegmentIndex</a></li><li class="access-export"><a href="shaka.media.SegmentIterator.html">shaka.media.SegmentIterator</a></li><li class="access-public"><a href="shaka.media.SegmentPrefetch.html">shaka.media.SegmentPrefetch</a></li><li class="access-public"><a href="shaka.media.SegmentPrefetchOperation.html">shaka.media.SegmentPrefetchOperation</a></li><li class="access-export"><a href="shaka.media.SegmentReference.html">shaka.media.SegmentReference</a></li><li class="access-public"><a href="shaka.media.SegmentUtils.html">shaka.media.SegmentUtils</a></li><li class="access-public"><a href="shaka.media.SkipRangeController.html">shaka.media.SkipRangeController</a></li><li class="access-public"><a href="shaka.media.SrcEqualsPlayhead.html">shaka.media.SrcEqualsPlayhead</a></li><li class="access-public"><a href="shaka.media.StallDetector.html">shaka.media.StallDetector</a></li><li class="access-public"><a href="shaka.media.StallDetector.MediaElementImplementation.html">shaka.media.StallDetector.MediaElementImplementation</a></li><li class="access-public"><a href="shaka.media.StreamingEngine.html">shaka.media.StreamingEngine</a></li><li class="access-public"><a href="shaka.media.TimeRangesUtils.html">shaka.media.TimeRangesUtils</a></li><li class="access-public"><a href="shaka.media.VideoWrapper.html">shaka.media.VideoWrapper</a></li><li class="access-public"><a href="shaka.media.VideoWrapper.PlayheadMover.html">shaka.media.VideoWrapper.PlayheadMover</a></li><li class="access-export"><a href="shaka.metadata.Id3Utils.html">shaka.metadata.Id3Utils</a></li><li class="access-export"><a href="shaka.metadata.Id3V1Utils.html">shaka.metadata.Id3V1Utils</a></li><li class="access-export"><a href="shaka.metadata.IlstUtils.html">shaka.metadata.IlstUtils</a></li><li class="access-export"><a href="shaka.metadata.Metadata.html">shaka.metadata.Metadata</a></li><li class="access-export"><a href="shaka.metadata.VorbisUtils.html">shaka.metadata.VorbisUtils</a></li><li class="access-public"><a href="shaka.mkv.MatroskaClusterParser.html">shaka.mkv.MatroskaClusterParser</a></li><li class="access-public"><a href="shaka.mkv.MatroskaCodecs.html">shaka.mkv.MatroskaCodecs</a></li><li class="access-public"><a href="shaka.mkv.MatroskaIndexParser.html">shaka.mkv.MatroskaIndexParser</a></li><li class="access-export"><a href="shaka.mkv.MatroskaParser.html">shaka.mkv.MatroskaParser</a></li><li class="access-public"><a href="shaka.msf.CatalogStore.html">shaka.msf.CatalogStore</a></li><li class="access-public"><a href="shaka.msf.Compression.html">shaka.msf.Compression</a></li><li class="access-export"><a href="shaka.msf.DialectRegistry.html">shaka.msf.DialectRegistry</a></li><li class="access-public"><a href="shaka.msf.draft18.Codec.html">shaka.msf.draft18.Codec</a></li><li class="access-public"><a href="shaka.msf.draft18.Dialect.html">shaka.msf.draft18.Dialect</a></li><li class="access-public"><a href="shaka.msf.draft18.MessageWriter.html">shaka.msf.draft18.MessageWriter</a></li><li class="access-public"><a href="shaka.msf.draft18.Session.html">shaka.msf.draft18.Session</a></li><li class="access-public"><a href="shaka.msf.draft20.Dialect.html">shaka.msf.draft20.Dialect</a></li><li class="access-public"><a href="shaka.msf.draft20.MessageWriter.html">shaka.msf.draft20.MessageWriter</a></li><li class="access-public"><a href="shaka.msf.draft22.Dialect.html">shaka.msf.draft22.Dialect</a></li><li class="access-public"><a href="shaka.msf.draft22.MessageWriter.html">shaka.msf.draft22.MessageWriter</a></li><li class="access-public"><a href="shaka.msf.draft23.Dialect.html">shaka.msf.draft23.Dialect</a></li><li class="access-public"><a href="shaka.msf.draft23.MessageWriter.html">shaka.msf.draft23.MessageWriter</a></li><li class="access-public"><a href="shaka.msf.EventTimeline.html">shaka.msf.EventTimeline</a></li><li class="access-public"><a href="shaka.msf.JoinGate.html">shaka.msf.JoinGate</a></li><li class="access-public"><a href="shaka.msf.LOCMAFParser.html">shaka.msf.LOCMAFParser</a></li><li class="access-public"><a href="shaka.msf.LOCParser.html">shaka.msf.LOCParser</a></li><li class="access-public"><a href="shaka.msf.MediaTimeline.html">shaka.msf.MediaTimeline</a></li><li class="access-export"><a href="shaka.msf.MSFParser.html">shaka.msf.MSFParser</a></li><li class="access-export"><a href="shaka.msf.MSFPresentationTimeline.html">shaka.msf.MSFPresentationTimeline</a></li><li class="access-export"><a href="shaka.msf.MSFTransport.html">shaka.msf.MSFTransport</a></li><li class="access-public"><a href="shaka.msf.packaging.Cmaf.html">shaka.msf.packaging.Cmaf</a></li><li class="access-public"><a href="shaka.msf.packaging.CmafSegmenter.html">shaka.msf.packaging.CmafSegmenter</a></li><li class="access-public"><a href="shaka.msf.packaging.Loc.html">shaka.msf.packaging.Loc</a></li><li class="access-public"><a href="shaka.msf.packaging.Locmaf.html">shaka.msf.packaging.Locmaf</a></li><li class="access-public"><a href="shaka.msf.packaging.LocmafSegmenter.html">shaka.msf.packaging.LocmafSegmenter</a></li><li class="access-public"><a href="shaka.msf.packaging.LocSegmenter.html">shaka.msf.packaging.LocSegmenter</a></li><li class="access-public"><a href="shaka.msf.packaging.Mpeg2ts.html">shaka.msf.packaging.Mpeg2ts</a></li><li class="access-public"><a href="shaka.msf.packaging.Mpeg2tsProgram.html">shaka.msf.packaging.Mpeg2tsProgram</a></li><li class="access-public"><a href="shaka.msf.packaging.Mpeg2tsSegmenter.html">shaka.msf.packaging.Mpeg2tsSegmenter</a></li><li class="access-export"><a href="shaka.msf.PackagingRegistry.html">shaka.msf.PackagingRegistry</a></li><li class="access-public"><a href="shaka.msf.Reader.html">shaka.msf.Reader</a></li><li class="access-public"><a href="shaka.msf.TrackAliasRegistry.html">shaka.msf.TrackAliasRegistry</a></li><li class="access-public"><a href="shaka.msf.Writer.html">shaka.msf.Writer</a></li><li class="access-public"><a href="shaka.net.Backoff.html">shaka.net.Backoff</a></li><li class="access-export"><a href="shaka.net.DataUriPlugin.html">shaka.net.DataUriPlugin</a></li><li class="access-export"><a href="shaka.net.HttpFetchPlugin.html">shaka.net.HttpFetchPlugin</a></li><li class="access-private"><a href="shaka.net.HttpFetchPlugin.BodyBuffer_.html">shaka.net.HttpFetchPlugin.BodyBuffer_</a></li><li class="access-export"><a href="shaka.net.HttpPluginUtils.html">shaka.net.HttpPluginUtils</a></li><li class="access-export"><a href="shaka.net.HttpXHRPlugin.html">shaka.net.HttpXHRPlugin</a></li><li class="access-export"><a href="shaka.net.NetworkingEngine.html">shaka.net.NetworkingEngine</a></li><li class="access-export"><a href="shaka.net.NetworkingEngine.NumBytesRemainingClass.html">shaka.net.NetworkingEngine.NumBytesRemainingClass</a></li><li class="access-export"><a href="shaka.net.NetworkingEngine.PendingRequest.html">shaka.net.NetworkingEngine.PendingRequest</a></li><li class="access-public"><a href="shaka.net.NetworkingUtils.html">shaka.net.NetworkingUtils</a></li><li class="access-public"><a href="shaka.offline.DownloadInfo.html">shaka.offline.DownloadInfo</a></li><li class="access-public"><a href="shaka.offline.DownloadManager.html">shaka.offline.DownloadManager</a></li><li class="access-public"><a href="shaka.offline.DownloadProgressEstimator.html">shaka.offline.DownloadProgressEstimator</a></li><li class="access-public"><a href="shaka.offline.indexeddb.BaseStorageCell.html">shaka.offline.indexeddb.BaseStorageCell</a></li><li class="access-public"><a href="shaka.offline.indexeddb.DBConnection.html">shaka.offline.indexeddb.DBConnection</a></li><li class="access-public"><a href="shaka.offline.indexeddb.DBOperation.html">shaka.offline.indexeddb.DBOperation</a></li><li class="access-public"><a href="shaka.offline.indexeddb.EmeSessionStorageCell.html">shaka.offline.indexeddb.EmeSessionStorageCell</a></li><li class="access-public"><a href="shaka.offline.indexeddb.StorageMechanism.html">shaka.offline.indexeddb.StorageMechanism</a></li><li class="access-public"><a href="shaka.offline.indexeddb.V1StorageCell.html">shaka.offline.indexeddb.V1StorageCell</a></li><li class="access-public"><a href="shaka.offline.indexeddb.V2StorageCell.html">shaka.offline.indexeddb.V2StorageCell</a></li><li class="access-public"><a href="shaka.offline.indexeddb.V5StorageCell.html">shaka.offline.indexeddb.V5StorageCell</a></li><li class="access-public"><a href="shaka.offline.ManifestConverter.html">shaka.offline.ManifestConverter</a></li><li class="access-public"><a href="shaka.offline.OfflineManifestParser.html">shaka.offline.OfflineManifestParser</a></li><li class="access-export"><a href="shaka.offline.OfflineScheme.html">shaka.offline.OfflineScheme</a></li><li class="access-public"><a href="shaka.offline.OfflineUri.html">shaka.offline.OfflineUri</a></li><li class="access-public"><a href="shaka.offline.SessionDeleter.html">shaka.offline.SessionDeleter</a></li><li class="access-export"><a href="shaka.offline.Storage.html">shaka.offline.Storage</a></li><li class="access-export"><a href="shaka.offline.StorageMuxer.html">shaka.offline.StorageMuxer</a></li><li class="access-public"><a href="shaka.offline.StoredContentUtils.html">shaka.offline.StoredContentUtils</a></li><li class="access-public"><a href="shaka.offline.StreamBandwidthEstimator.html">shaka.offline.StreamBandwidthEstimator</a></li><li class="access-export"><a href="shaka.Player.html">shaka.Player</a></li><li class="access-export"><a href="shaka.polyfill.html">shaka.polyfill</a></li><li class="access-export"><a href="shaka.polyfill.Aria.html">shaka.polyfill.Aria</a></li><li class="access-export"><a href="shaka.polyfill.ElementClosest.html">shaka.polyfill.ElementClosest</a></li><li class="access-export"><a href="shaka.polyfill.EmeEncryptionScheme.html">shaka.polyfill.EmeEncryptionScheme</a></li><li class="access-public"><a href="shaka.polyfill.EmeEncryptionSchemePolyfillMediaKeySystemAccess.html">shaka.polyfill.EmeEncryptionSchemePolyfillMediaKeySystemAccess</a></li><li class="access-export"><a href="shaka.polyfill.Fullscreen.html">shaka.polyfill.Fullscreen</a></li><li class="access-export"><a href="shaka.polyfill.Map.html">shaka.polyfill.Map</a></li><li class="access-export"><a href="shaka.polyfill.MCapEncryptionScheme.html">shaka.polyfill.MCapEncryptionScheme</a></li><li class="access-export"><a href="shaka.polyfill.MediaCapabilities.html">shaka.polyfill.MediaCapabilities</a></li><li class="access-public"><a href="shaka.polyfill.MediaKeyStatusMap.html">shaka.polyfill.MediaKeyStatusMap</a></li><li class="access-export"><a href="shaka.polyfill.MediaSource.html">shaka.polyfill.MediaSource</a></li><li class="access-export"><a href="shaka.polyfill.Orientation.html">shaka.polyfill.Orientation</a></li><li class="access-export"><a href="shaka.polyfill.PatchedMediaKeysApple.html">shaka.polyfill.PatchedMediaKeysApple</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysApple.MediaKeys.html">shaka.polyfill.PatchedMediaKeysApple.MediaKeys</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysApple.MediaKeySession.html">shaka.polyfill.PatchedMediaKeysApple.MediaKeySession</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysApple.MediaKeySystemAccess.html">shaka.polyfill.PatchedMediaKeysApple.MediaKeySystemAccess</a></li><li class="access-export"><a href="shaka.polyfill.PatchedMediaKeysCert.html">shaka.polyfill.PatchedMediaKeysCert</a></li><li class="access-export"><a href="shaka.polyfill.PatchedMediaKeysWebkit.html">shaka.polyfill.PatchedMediaKeysWebkit</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysWebkit.MediaKeys.html">shaka.polyfill.PatchedMediaKeysWebkit.MediaKeys</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysWebkit.MediaKeySession.html">shaka.polyfill.PatchedMediaKeysWebkit.MediaKeySession</a></li><li class="access-public"><a href="shaka.polyfill.PatchedMediaKeysWebkit.MediaKeySystemAccess.html">shaka.polyfill.PatchedMediaKeysWebkit.MediaKeySystemAccess</a></li><li class="access-export"><a href="shaka.polyfill.PiPWebkit.html">shaka.polyfill.PiPWebkit</a></li><li class="access-export"><a href="shaka.polyfill.PointerEvents.html">shaka.polyfill.PointerEvents</a></li><li class="access-export"><a href="shaka.polyfill.RandomUUID.html">shaka.polyfill.RandomUUID</a></li><li class="access-export"><a href="shaka.polyfill.Symbol.html">shaka.polyfill.Symbol</a></li><li class="access-export"><a href="shaka.polyfill.TypedArray.html">shaka.polyfill.TypedArray</a></li><li class="access-export"><a href="shaka.polyfill.URLSearchParams.html">shaka.polyfill.URLSearchParams</a></li><li class="access-private"><a href="shaka.polyfill.URLSearchParams.html#.URLSearchParams_">shaka.polyfill.URLSearchParams.URLSearchParams_</a></li><li class="access-export"><a href="shaka.polyfill.VideoFrameCallback.html">shaka.polyfill.VideoFrameCallback</a></li><li class="access-export"><a href="shaka.polyfill.VideoPlaybackQuality.html">shaka.polyfill.VideoPlaybackQuality</a></li><li class="access-export"><a href="shaka.polyfill.VideoPlayPromise.html">shaka.polyfill.VideoPlayPromise</a></li><li class="access-export"><a href="shaka.polyfill.VTTCue.html">shaka.polyfill.VTTCue</a></li><li class="access-export"><a href="shaka.queue.QueueManager.html">shaka.queue.QueueManager</a></li><li class="access-export"><a href="shaka.text.Cue.html">shaka.text.Cue</a></li><li class="access-export"><a href="shaka.text.CueRegion.html">shaka.text.CueRegion</a></li><li class="access-export"><a href="shaka.text.MatroskaTextParser.html">shaka.text.MatroskaTextParser</a></li><li class="access-export"><a href="shaka.text.Mp4TtmlParser.html">shaka.text.Mp4TtmlParser</a></li><li class="access-export"><a href="shaka.text.Mp4VttParser.html">shaka.text.Mp4VttParser</a></li><li class="access-public"><a href="shaka.text.NativeChaptersManager.html">shaka.text.NativeChaptersManager</a></li><li class="access-export"><a href="shaka.text.NativeTextDisplayer.html">shaka.text.NativeTextDisplayer</a></li><li class="access-public"><a href="shaka.text.SpeechCaptionSegmenter.html">shaka.text.SpeechCaptionSegmenter</a></li><li class="access-public"><a href="shaka.text.SpeechToText.html">shaka.text.SpeechToText</a></li><li class="access-public"><a href="shaka.text.SpeechTranslatorController.html">shaka.text.SpeechTranslatorController</a></li><li class="access-export"><a href="shaka.text.SrtTextParser.html">shaka.text.SrtTextParser</a></li><li class="access-export"><a href="shaka.text.SsaTextParser.html">shaka.text.SsaTextParser</a></li><li class="access-export"><a href="shaka.text.StubTextDisplayer.html">shaka.text.StubTextDisplayer</a></li><li class="access-export"><a href="shaka.text.TextEngine.html">shaka.text.TextEngine</a></li><li class="access-export"><a href="shaka.text.TtmlTextParser.html">shaka.text.TtmlTextParser</a></li><li class="access-private"><a href="shaka.text.TtmlTextParser.RateInfo_.html">shaka.text.TtmlTextParser.RateInfo_</a></li><li class="access-export"><a href="shaka.text.UITextDisplayer.html">shaka.text.UITextDisplayer</a></li><li class="access-export"><a href="shaka.text.VttTextParser.html">shaka.text.VttTextParser</a></li><li class="access-export"><a href="shaka.text.WebVttGenerator.html">shaka.text.WebVttGenerator</a></li><li class="access-public"><a href="shaka.text-shaka.text.SpeechRecognitionController.html">shaka.text~shaka.text.SpeechRecognitionController</a></li><li class="access-export"><a href="shaka.transmuxer.AacTransmuxer.html">shaka.transmuxer.AacTransmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.Ac3Transmuxer.html">shaka.transmuxer.Ac3Transmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.BaseTransmuxer.html">shaka.transmuxer.BaseTransmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.Ec3Transmuxer.html">shaka.transmuxer.Ec3Transmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.LocTransmuxer.html">shaka.transmuxer.LocTransmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.MatroskaTransmuxer.html">shaka.transmuxer.MatroskaTransmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.Mp3Transmuxer.html">shaka.transmuxer.Mp3Transmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.MpegTsTransmuxer.html">shaka.transmuxer.MpegTsTransmuxer</a></li><li class="access-export"><a href="shaka.transmuxer.TransmuxerEngine.html">shaka.transmuxer.TransmuxerEngine</a></li><li class="access-export"><a href="shaka.transmuxer.TransmuxerProxy.html">shaka.transmuxer.TransmuxerProxy</a></li><li class="access-public"><a href="shaka.transmuxer.TransmuxerUtils.html">shaka.transmuxer.TransmuxerUtils</a></li><li class="access-export"><a href="shaka.transmuxer.TransmuxerWorker.html">shaka.transmuxer.TransmuxerWorker</a></li><li class="access-export"><a href="shaka.transmuxer.TsTransmuxer.html">shaka.transmuxer.TsTransmuxer</a></li><li class="access-export"><a href="shaka.ui.AdInfo.html">shaka.ui.AdInfo</a></li><li class="access-export"><a href="shaka.ui.AdStatisticsButton.html">shaka.ui.AdStatisticsButton</a></li><li class="access-public"><a href="shaka.ui.AdStatisticsButton.Factory.html">shaka.ui.AdStatisticsButton.Factory</a></li><li class="access-export"><a href="shaka.ui.AudioLanguageSelection.html">shaka.ui.AudioLanguageSelection</a></li><li class="access-public"><a href="shaka.ui.AudioLanguageSelection.Factory.html">shaka.ui.AudioLanguageSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.AutoPlayNextButton.html">shaka.ui.AutoPlayNextButton</a></li><li class="access-public"><a href="shaka.ui.AutoPlayNextButton.Factory.html">shaka.ui.AutoPlayNextButton.Factory</a></li><li class="access-export"><a href="shaka.ui.CaptionsSettingsGroup.html">shaka.ui.CaptionsSettingsGroup</a></li><li class="access-public"><a href="shaka.ui.CaptionsSettingsGroup.Factory.html">shaka.ui.CaptionsSettingsGroup.Factory</a></li><li class="access-export"><a href="shaka.ui.CastButton.html">shaka.ui.CastButton</a></li><li class="access-public"><a href="shaka.ui.CastButton.Factory.html">shaka.ui.CastButton.Factory</a></li><li class="access-export"><a href="shaka.ui.ChapterSelection.html">shaka.ui.ChapterSelection</a></li><li class="access-public"><a href="shaka.ui.ChapterSelection.Factory.html">shaka.ui.ChapterSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.ContentTitle.html">shaka.ui.ContentTitle</a></li><li class="access-public"><a href="shaka.ui.ContentTitle.Factory.html">shaka.ui.ContentTitle.Factory</a></li><li class="access-export"><a href="shaka.ui.ContextMenu.html">shaka.ui.ContextMenu</a></li><li class="access-export"><a href="shaka.ui.Controls.html">shaka.ui.Controls</a></li><li class="access-export"><a href="shaka.ui.CopyVideoFrameButton.html">shaka.ui.CopyVideoFrameButton</a></li><li class="access-public"><a href="shaka.ui.CopyVideoFrameButton.Factory.html">shaka.ui.CopyVideoFrameButton.Factory</a></li><li class="access-export"><a href="shaka.ui.Element.html">shaka.ui.Element</a></li><li class="access-export"><a href="shaka.ui.FastForwardButton.html">shaka.ui.FastForwardButton</a></li><li class="access-public"><a href="shaka.ui.FastForwardButton.Factory.html">shaka.ui.FastForwardButton.Factory</a></li><li class="access-export"><a href="shaka.ui.FullscreenButton.html">shaka.ui.FullscreenButton</a></li><li class="access-public"><a href="shaka.ui.FullscreenButton.Factory.html">shaka.ui.FullscreenButton.Factory</a></li><li class="access-export"><a href="shaka.ui.HiddenFastForwardButton.html">shaka.ui.HiddenFastForwardButton</a></li><li class="access-export"><a href="shaka.ui.HiddenRewindButton.html">shaka.ui.HiddenRewindButton</a></li><li class="access-export"><a href="shaka.ui.HiddenSeekButton.html">shaka.ui.HiddenSeekButton</a></li><li class="access-public"><a href="shaka.ui.HoldToSpeedUp.html">shaka.ui.HoldToSpeedUp</a></li><li class="access-export"><a href="shaka.ui.Icon.html">shaka.ui.Icon</a></li><li class="access-export"><a href="shaka.ui.IconRegistry.html">shaka.ui.IconRegistry</a></li><li class="access-export"><a href="shaka.ui.Localization.html">shaka.ui.Localization</a></li><li class="access-export"><a href="shaka.ui.LoopButton.html">shaka.ui.LoopButton</a></li><li class="access-public"><a href="shaka.ui.LoopButton.Factory.html">shaka.ui.LoopButton.Factory</a></li><li class="access-public"><a href="shaka.ui.Matrix4x4.html">shaka.ui.Matrix4x4</a></li><li class="access-public"><a href="shaka.ui.MatrixQuaternion.html">shaka.ui.MatrixQuaternion</a></li><li class="access-export"><a href="shaka.ui.MediaSession.html">shaka.ui.MediaSession</a></li><li class="access-export"><a href="shaka.ui.MenuBase.html">shaka.ui.MenuBase</a></li><li class="access-export"><a href="shaka.ui.MenuGroup.html">shaka.ui.MenuGroup</a></li><li class="access-export"><a href="shaka.ui.MuteButton.html">shaka.ui.MuteButton</a></li><li class="access-public"><a href="shaka.ui.MuteButton.Factory.html">shaka.ui.MuteButton.Factory</a></li><li class="access-export"><a href="shaka.ui.MuteVolumeBar.html">shaka.ui.MuteVolumeBar</a></li><li class="access-public"><a href="shaka.ui.MuteVolumeBar.Factory.html">shaka.ui.MuteVolumeBar.Factory</a></li><li class="access-export"><a href="shaka.ui.OverflowMenu.html">shaka.ui.OverflowMenu</a></li><li class="access-public"><a href="shaka.ui.OverflowMenu.Factory.html">shaka.ui.OverflowMenu.Factory</a></li><li class="access-export"><a href="shaka.ui.Overlay.html">shaka.ui.Overlay</a></li><li class="access-export"><a href="shaka.ui.PipButton.html">shaka.ui.PipButton</a></li><li class="access-public"><a href="shaka.ui.PipButton.Factory.html">shaka.ui.PipButton.Factory</a></li><li class="access-export"><a href="shaka.ui.PlaybackRateSelection.html">shaka.ui.PlaybackRateSelection</a></li><li class="access-public"><a href="shaka.ui.PlaybackRateSelection.Factory.html">shaka.ui.PlaybackRateSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.PlayButton.html">shaka.ui.PlayButton</a></li><li class="access-public"><a href="shaka.ui.PlayButton.BufferingFactory.html">shaka.ui.PlayButton.BufferingFactory</a></li><li class="access-public"><a href="shaka.ui.PlayButton.Factory.html">shaka.ui.PlayButton.Factory</a></li><li class="access-export"><a href="shaka.ui.PresentationTimeTracker.html">shaka.ui.PresentationTimeTracker</a></li><li class="access-public"><a href="shaka.ui.PresentationTimeTracker.Factory.html">shaka.ui.PresentationTimeTracker.Factory</a></li><li class="access-export"><a href="shaka.ui.QueueButton.html">shaka.ui.QueueButton</a></li><li class="access-public"><a href="shaka.ui.QueueButton.Factory.html">shaka.ui.QueueButton.Factory</a></li><li class="access-export"><a href="shaka.ui.RangeElement.html">shaka.ui.RangeElement</a></li><li class="access-export"><a href="shaka.ui.RecenterVRButton.html">shaka.ui.RecenterVRButton</a></li><li class="access-public"><a href="shaka.ui.RecenterVRButton.Factory.html">shaka.ui.RecenterVRButton.Factory</a></li><li class="access-export"><a href="shaka.ui.RemoteButton.html">shaka.ui.RemoteButton</a></li><li class="access-public"><a href="shaka.ui.RemoteButton.Factory.html">shaka.ui.RemoteButton.Factory</a></li><li class="access-export"><a href="shaka.ui.ResolutionSelection.html">shaka.ui.ResolutionSelection</a></li><li class="access-public"><a href="shaka.ui.ResolutionSelection.Factory.html">shaka.ui.ResolutionSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.RewindButton.html">shaka.ui.RewindButton</a></li><li class="access-public"><a href="shaka.ui.RewindButton.Factory.html">shaka.ui.RewindButton.Factory</a></li><li class="access-export"><a href="shaka.ui.SaveVideoFrameButton.html">shaka.ui.SaveVideoFrameButton</a></li><li class="access-public"><a href="shaka.ui.SaveVideoFrameButton.Factory.html">shaka.ui.SaveVideoFrameButton.Factory</a></li><li class="access-export"><a href="shaka.ui.SeekBar.html">shaka.ui.SeekBar</a></li><li class="access-export"><a href="shaka.ui.SeekBar.Factory.html">shaka.ui.SeekBar.Factory</a></li><li class="access-export"><a href="shaka.ui.SeekButton.html">shaka.ui.SeekButton</a></li><li class="access-public"><a href="shaka.ui.SeekButton.SeekBackwardFactory.html">shaka.ui.SeekButton.SeekBackwardFactory</a></li><li class="access-public"><a href="shaka.ui.SeekButton.SeekForwardFactory.html">shaka.ui.SeekButton.SeekForwardFactory</a></li><li class="access-export"><a href="shaka.ui.SettingsMenu.html">shaka.ui.SettingsMenu</a></li><li class="access-export"><a href="shaka.ui.SkipAdButton.html">shaka.ui.SkipAdButton</a></li><li class="access-export"><a href="shaka.ui.SkipNextButton.html">shaka.ui.SkipNextButton</a></li><li class="access-public"><a href="shaka.ui.SkipNextButton.AlwaysFactory.html">shaka.ui.SkipNextButton.AlwaysFactory</a></li><li class="access-public"><a href="shaka.ui.SkipNextButton.Factory.html">shaka.ui.SkipNextButton.Factory</a></li><li class="access-export"><a href="shaka.ui.SkipPreviousButton.html">shaka.ui.SkipPreviousButton</a></li><li class="access-public"><a href="shaka.ui.SkipPreviousButton.AlwaysFactory.html">shaka.ui.SkipPreviousButton.AlwaysFactory</a></li><li class="access-public"><a href="shaka.ui.SkipPreviousButton.Factory.html">shaka.ui.SkipPreviousButton.Factory</a></li><li class="access-export"><a href="shaka.ui.SkipQueueButton.html">shaka.ui.SkipQueueButton</a></li><li class="access-public"><a href="shaka.ui.SkipQueueButton.SkipNextAlwaysFactory.html">shaka.ui.SkipQueueButton.SkipNextAlwaysFactory</a></li><li class="access-public"><a href="shaka.ui.SkipQueueButton.SkipNextFactory.html">shaka.ui.SkipQueueButton.SkipNextFactory</a></li><li class="access-public"><a href="shaka.ui.SkipQueueButton.SkipPreviousAlwaysFactory.html">shaka.ui.SkipQueueButton.SkipPreviousAlwaysFactory</a></li><li class="access-public"><a href="shaka.ui.SkipQueueButton.SkipPreviousFactory.html">shaka.ui.SkipQueueButton.SkipPreviousFactory</a></li><li class="access-export"><a href="shaka.ui.Spacer.html">shaka.ui.Spacer</a></li><li class="access-public"><a href="shaka.ui.Spacer.Factory.html">shaka.ui.Spacer.Factory</a></li><li class="access-export"><a href="shaka.ui.StatisticsButton.html">shaka.ui.StatisticsButton</a></li><li class="access-public"><a href="shaka.ui.StatisticsButton.Factory.html">shaka.ui.StatisticsButton.Factory</a></li><li class="access-export"><a href="shaka.ui.StatisticsButtonBase.html">shaka.ui.StatisticsButtonBase</a></li><li class="access-export"><a href="shaka.ui.TextBackgroundColor.html">shaka.ui.TextBackgroundColor</a></li><li class="access-public"><a href="shaka.ui.TextBackgroundColor.Factory.html">shaka.ui.TextBackgroundColor.Factory</a></li><li class="access-export"><a href="shaka.ui.TextBackgroundOpacity.html">shaka.ui.TextBackgroundOpacity</a></li><li class="access-public"><a href="shaka.ui.TextBackgroundOpacity.Factory.html">shaka.ui.TextBackgroundOpacity.Factory</a></li><li class="access-export"><a href="shaka.ui.TextCharacterEdgeStyle.html">shaka.ui.TextCharacterEdgeStyle</a></li><li class="access-public"><a href="shaka.ui.TextCharacterEdgeStyle.Factory.html">shaka.ui.TextCharacterEdgeStyle.Factory</a></li><li class="access-export"><a href="shaka.ui.TextColorMenu.html">shaka.ui.TextColorMenu</a></li><li class="access-export"><a href="shaka.ui.TextFontColor.html">shaka.ui.TextFontColor</a></li><li class="access-public"><a href="shaka.ui.TextFontColor.Factory.html">shaka.ui.TextFontColor.Factory</a></li><li class="access-export"><a href="shaka.ui.TextFontFamily.html">shaka.ui.TextFontFamily</a></li><li class="access-public"><a href="shaka.ui.TextFontFamily.Factory.html">shaka.ui.TextFontFamily.Factory</a></li><li class="access-export"><a href="shaka.ui.TextFontOpacity.html">shaka.ui.TextFontOpacity</a></li><li class="access-public"><a href="shaka.ui.TextFontOpacity.Factory.html">shaka.ui.TextFontOpacity.Factory</a></li><li class="access-export"><a href="shaka.ui.TextOpacityMenu.html">shaka.ui.TextOpacityMenu</a></li><li class="access-export"><a href="shaka.ui.TextPosition.html">shaka.ui.TextPosition</a></li><li class="access-public"><a href="shaka.ui.TextPosition.Factory.html">shaka.ui.TextPosition.Factory</a></li><li class="access-export"><a href="shaka.ui.TextSelection.html">shaka.ui.TextSelection</a></li><li class="access-public"><a href="shaka.ui.TextSelection.Factory.html">shaka.ui.TextSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.TextSize.html">shaka.ui.TextSize</a></li><li class="access-public"><a href="shaka.ui.TextSize.Factory.html">shaka.ui.TextSize.Factory</a></li><li class="access-export"><a href="shaka.ui.TextStyleGroup.html">shaka.ui.TextStyleGroup</a></li><li class="access-public"><a href="shaka.ui.TextStyleGroup.Factory.html">shaka.ui.TextStyleGroup.Factory</a></li><li class="access-export"><a href="shaka.ui.TextStyleMenu.html">shaka.ui.TextStyleMenu</a></li><li class="access-public"><a href="shaka.ui.TextStylePreview.html">shaka.ui.TextStylePreview</a></li><li class="access-export"><a href="shaka.ui.TextStyleResetButton.html">shaka.ui.TextStyleResetButton</a></li><li class="access-public"><a href="shaka.ui.TextStyleResetButton.Factory.html">shaka.ui.TextStyleResetButton.Factory</a></li><li class="access-export"><a href="shaka.ui.TextWindowColor.html">shaka.ui.TextWindowColor</a></li><li class="access-public"><a href="shaka.ui.TextWindowColor.Factory.html">shaka.ui.TextWindowColor.Factory</a></li><li class="access-export"><a href="shaka.ui.TextWindowOpacity.html">shaka.ui.TextWindowOpacity</a></li><li class="access-public"><a href="shaka.ui.TextWindowOpacity.Factory.html">shaka.ui.TextWindowOpacity.Factory</a></li><li class="access-export"><a href="shaka.ui.ToggleStereoscopicButton.html">shaka.ui.ToggleStereoscopicButton</a></li><li class="access-public"><a href="shaka.ui.ToggleStereoscopicButton.Factory.html">shaka.ui.ToggleStereoscopicButton.Factory</a></li><li class="access-export"><a href="shaka.ui.TrickPlayButton.html">shaka.ui.TrickPlayButton</a></li><li class="access-public"><a href="shaka.ui.TrickPlayButton.FastForwardFactory.html">shaka.ui.TrickPlayButton.FastForwardFactory</a></li><li class="access-public"><a href="shaka.ui.TrickPlayButton.RewindFactory.html">shaka.ui.TrickPlayButton.RewindFactory</a></li><li class="access-public"><a href="shaka.ui.UpNext.html">shaka.ui.UpNext</a></li><li class="access-export"><a href="shaka.ui.VideoTypeSelection.html">shaka.ui.VideoTypeSelection</a></li><li class="access-public"><a href="shaka.ui.VideoTypeSelection.Factory.html">shaka.ui.VideoTypeSelection.Factory</a></li><li class="access-export"><a href="shaka.ui.VolumeBar.html">shaka.ui.VolumeBar</a></li><li class="access-public"><a href="shaka.ui.VolumeBar.Factory.html">shaka.ui.VolumeBar.Factory</a></li><li class="access-public"><a href="shaka.ui.VRManager.html">shaka.ui.VRManager</a></li><li class="access-public"><a href="shaka.ui.VRPad.html">shaka.ui.VRPad</a></li><li class="access-public"><a href="shaka.ui.VRWebgl.html">shaka.ui.VRWebgl</a></li><li class="access-export"><a href="shaka.ui.Watermark.html">shaka.ui.Watermark</a></li><li class="access-export"><a href="shaka.util.AbortableOperation.html">shaka.util.AbortableOperation</a></li><li class="access-public"><a href="shaka.util.ArrayUtils.html">shaka.util.ArrayUtils</a></li><li class="access-export"><a href="shaka.util.BufferUtils.html">shaka.util.BufferUtils</a></li><li class="access-public"><a href="shaka.util.CmcdManager.html">shaka.util.CmcdManager</a></li><li class="access-export"><a href="shaka.util.CmsdManager.html">shaka.util.CmsdManager</a></li><li class="access-export"><a href="shaka.util.ConfigUtils.html">shaka.util.ConfigUtils</a></li><li class="access-public"><a href="shaka.util.ContentSteeringManager.html">shaka.util.ContentSteeringManager</a></li><li class="access-export"><a href="shaka.util.DataViewReader.html">shaka.util.DataViewReader</a></li><li class="access-export"><a href="shaka.util.DataViewWriter.html">shaka.util.DataViewWriter</a></li><li class="access-public"><a href="shaka.util.Destroyer.html">shaka.util.Destroyer</a></li><li class="access-export"><a href="shaka.util.Dom.html">shaka.util.Dom</a></li><li class="access-public"><a href="shaka.util.EbmlParser.html">shaka.util.EbmlParser</a></li><li class="access-export"><a href="shaka.util.Error.html">shaka.util.Error</a></li><li class="access-export"><a href="shaka.util.EventManager.html">shaka.util.EventManager</a></li><li class="access-private"><a href="shaka.util.EventManager.Binding_.html">shaka.util.EventManager.Binding_</a></li><li class="access-export"><a href="shaka.util.ExpGolomb.html">shaka.util.ExpGolomb</a></li><li class="access-export"><a href="shaka.util.FakeEvent.html">shaka.util.FakeEvent</a></li><li class="access-export"><a href="shaka.util.FakeEventTarget.html">shaka.util.FakeEventTarget</a></li><li class="access-public"><a href="shaka.util.Functional.html">shaka.util.Functional</a></li><li class="access-public"><a href="shaka.util.Iterables.html">shaka.util.Iterables</a></li><li class="access-export"><a href="shaka.util.LanguageUtils.html">shaka.util.LanguageUtils</a></li><li class="access-public"><a href="shaka.util.Lazy.html">shaka.util.Lazy</a></li><li class="access-public"><a href="shaka.util.ManifestParserUtils.html">shaka.util.ManifestParserUtils</a></li><li class="access-public"><a href="shaka.util.MapUtils.html">shaka.util.MapUtils</a></li><li class="access-export"><a href="shaka.util.MimeUtils.html">shaka.util.MimeUtils</a></li><li class="access-public"><a href="shaka.util.Mp4Generator.html">shaka.util.Mp4Generator</a></li><li class="access-export"><a href="shaka.util.Mp4Parser.html">shaka.util.Mp4Parser</a></li><li class="access-public"><a href="shaka.util.MultiMap.html">shaka.util.MultiMap</a></li><li class="access-public"><a href="shaka.util.Mutex.html">shaka.util.Mutex</a></li><li class="access-export"><a href="shaka.util.ObjectUtils.html">shaka.util.ObjectUtils</a></li><li class="access-public"><a href="shaka.util.Obu.html">shaka.util.Obu</a></li><li class="access-public"><a href="shaka.util.OperationManager.html">shaka.util.OperationManager</a></li><li class="access-export"><a href="shaka.util.PeriodCombiner.html">shaka.util.PeriodCombiner</a></li><li class="access-export"><a href="shaka.util.PlayerConfiguration.html">shaka.util.PlayerConfiguration</a></li><li class="access-public"><a href="shaka.util.ProtobufParser.html">shaka.util.ProtobufParser</a></li><li class="access-public"><a href="shaka.util.Pssh.html">shaka.util.Pssh</a></li><li class="access-public"><a href="shaka.util.Scte35.html">shaka.util.Scte35</a></li><li class="access-public"><a href="shaka.util.StateHistory.html">shaka.util.StateHistory</a></li><li class="access-public"><a href="shaka.util.Stats.html">shaka.util.Stats</a></li><li class="access-export"><a href="shaka.util.StreamUtils.html">shaka.util.StreamUtils</a></li><li class="access-export"><a href="shaka.util.StringUtils.html">shaka.util.StringUtils</a></li><li class="access-public"><a href="shaka.util.SwitchHistory.html">shaka.util.SwitchHistory</a></li><li class="access-public"><a href="shaka.util.TextParser.html">shaka.util.TextParser</a></li><li class="access-export"><a href="shaka.util.Timer.html">shaka.util.Timer</a></li><li class="access-export"><a href="shaka.util.TsParser.html">shaka.util.TsParser</a></li><li class="access-public"><a href="shaka.util.TXml.html">shaka.util.TXml</a></li><li class="access-export"><a href="shaka.util.Uint8ArrayUtils.html">shaka.util.Uint8ArrayUtils</a></li><li class="access-public"><a href="shaka.util.VideoFrameCallbackHandler.html">shaka.util.VideoFrameCallbackHandler</a></li><li class="access-public"><a href="shaka.util.WebmGenerator.html">shaka.util.WebmGenerator</a></li><li class="access-public"><a href="shaka.util-shaka.util.EbmlElement.html">shaka.util~shaka.util.EbmlElement</a></li></ul><h3>Enums</h3><ul><li class="access-public"><a href="shaka.cea.CeaUtils.CodecFamily.html">shaka.cea.CeaUtils.CodecFamily</a></li><li class="access-export"><a href="shaka.config.CharacterEdgeStyle.html">shaka.config.CharacterEdgeStyle</a></li><li class="access-export"><a href="shaka.config.CodecSwitchingStrategy.html">shaka.config.CodecSwitchingStrategy</a></li><li class="access-export"><a href="shaka.config.CrossBoundaryStrategy.html">shaka.config.CrossBoundaryStrategy</a></li><li class="access-export"><a href="shaka.config.FontFamily.html">shaka.config.FontFamily</a></li><li class="access-export"><a href="shaka.config.MsfVersion.html">shaka.config.MsfVersion</a></li><li class="access-export"><a href="shaka.config.PositionArea.html">shaka.config.PositionArea</a></li><li class="access-export"><a href="shaka.config.RepeatMode.html">shaka.config.RepeatMode</a></li><li class="access-public"><a href="shaka.hls.PlaylistType.html">shaka.hls.PlaylistType</a></li><li class="access-public"><a href="shaka.mkv.BlockAddType.html">shaka.mkv.BlockAddType</a></li><li class="access-public"><a href="shaka.mkv.BlockFlag.html">shaka.mkv.BlockFlag</a></li><li class="access-public"><a href="shaka.mkv.CodecId.html">shaka.mkv.CodecId</a></li><li class="access-public"><a href="shaka.mkv.ContentCompression.html">shaka.mkv.ContentCompression</a></li><li class="access-public"><a href="shaka.mkv.ElementId.html">shaka.mkv.ElementId</a></li><li class="access-public"><a href="shaka.mkv.Lacing.html">shaka.mkv.Lacing</a></li><li class="access-public"><a href="shaka.mkv.TrackType.html">shaka.mkv.TrackType</a></li><li class="access-private"><a href="shaka.msf.draft18.FetchType_.html">shaka.msf.draft18.FetchType_</a></li><li class="access-public"><a href="shaka.msf.draft18.MessageType.html">shaka.msf.draft18.MessageType</a></li><li class="access-public"><a href="shaka.msf.draft18.MessageTypeId.html">shaka.msf.draft18.MessageTypeId</a></li><li class="access-private"><a href="shaka.msf.draft18.StreamType_.html">shaka.msf.draft18.StreamType_</a></li><li class="access-public"><a href="shaka.msf.Utils.SetupOption.html">shaka.msf.Utils.SetupOption</a></li><li class="access-public"><a href="shaka.util.MediaElementEvent.html">shaka.util.MediaElementEvent</a></li></ul><h3>Interfaces</h3><ul><li class="access-public"><a href="shaka.ads.InterstitialAdSession.Tracker.html">shaka.ads.InterstitialAdSession.Tracker</a></li><li class="access-public"><a href="shaka.device.IDevice.html">shaka.device.IDevice</a></li><li class="access-export"><a href="shaka.extern.AbrManager.html">shaka.extern.AbrManager</a></li><li class="access-export"><a href="shaka.extern.AdaptationSetCriteria.html">shaka.extern.AdaptationSetCriteria</a></li><li class="access-public"><a href="shaka.extern.EmeSessionStorageCell.html">shaka.extern.EmeSessionStorageCell</a></li><li class="access-export"><a href="shaka.extern.Error.html">shaka.extern.Error</a></li><li class="access-export"><a href="shaka.extern.IAbortableOperation.html">shaka.extern.IAbortableOperation</a></li><li class="access-export"><a href="shaka.extern.IAd.html">shaka.extern.IAd</a></li><li class="access-export"><a href="shaka.extern.IAdManager.html">shaka.extern.IAdManager</a></li><li class="access-export"><a href="shaka.extern.ICaptionDecoder.html">shaka.extern.ICaptionDecoder</a></li><li class="access-export"><a href="shaka.extern.ICeaParser.html">shaka.extern.ICeaParser</a></li><li class="access-export"><a href="shaka.extern.IQueueManager.html">shaka.extern.IQueueManager</a></li><li class="access-export"><a href="shaka.extern.IUIElement.html">shaka.extern.IUIElement</a></li><li class="access-export"><a href="shaka.extern.IUIElement.Factory.html">shaka.extern.IUIElement.Factory</a></li><li class="access-export"><a href="shaka.extern.IUIMenuGroup.html">shaka.extern.IUIMenuGroup</a></li><li class="access-export"><a href="shaka.extern.IUIRangeElement.html">shaka.extern.IUIRangeElement</a></li><li class="access-export"><a href="shaka.extern.IUISeekBar.html">shaka.extern.IUISeekBar</a></li><li class="access-export"><a href="shaka.extern.IUISeekBar.Factory.html">shaka.extern.IUISeekBar.Factory</a></li><li class="access-export"><a href="shaka.extern.IUISettingsMenu.html">shaka.extern.IUISettingsMenu</a></li><li class="access-export"><a href="shaka.extern.ManifestParser.html">shaka.extern.ManifestParser</a></li><li class="access-export"><a href="shaka.extern.MetadataParser.html">shaka.extern.MetadataParser</a></li><li class="access-export"><a href="shaka.extern.MsfCodec.html">shaka.extern.MsfCodec</a></li><li class="access-export"><a href="shaka.extern.MsfDialect.html">shaka.extern.MsfDialect</a></li><li class="access-export"><a href="shaka.extern.MsfPackaging.html">shaka.extern.MsfPackaging</a></li><li class="access-export"><a href="shaka.extern.MsfSegmenter.html">shaka.extern.MsfSegmenter</a></li><li class="access-export"><a href="shaka.extern.MsfSession.html">shaka.extern.MsfSession</a></li><li class="access-export"><a href="shaka.extern.SegmentIndex.html">shaka.extern.SegmentIndex</a></li><li class="access-public"><a href="shaka.extern.StorageCell.html">shaka.extern.StorageCell</a></li><li class="access-public"><a href="shaka.extern.StorageMechanism.html">shaka.extern.StorageMechanism</a></li><li class="access-export"><a href="shaka.extern.TextDisplayer.html">shaka.extern.TextDisplayer</a></li><li class="access-export"><a href="shaka.extern.TextParser.html">shaka.extern.TextParser</a></li><li class="access-export"><a href="shaka.extern.Transmuxer.html">shaka.extern.Transmuxer</a></li><li class="access-public"><a href="shaka.media.IPlayheadObserver.html">shaka.media.IPlayheadObserver</a></li><li class="access-public"><a href="shaka.media.Playhead.html">shaka.media.Playhead</a></li><li class="access-public"><a href="shaka.media.StallDetector.Implementation.html">shaka.media.StallDetector.Implementation</a></li><li class="access-export"><a href="shaka.util.IDestroyable.html">shaka.util.IDestroyable</a></li><li class="access-export"><a href="shaka.util.IReleasable.html">shaka.util.IReleasable</a></li><li class="access-public"><a href="shaka.util.SegmentGenerator.html">shaka.util.SegmentGenerator</a></li></ul><h3>Events</h3><ul><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdBufferingEvent">shaka.ads.AdManager.AdBufferingEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdClickedEvent">shaka.ads.AdManager.AdClickedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdClickEvent">shaka.ads.AdManager.AdClickEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdClosedEvent">shaka.ads.AdManager.AdClosedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdCompleteEvent">shaka.ads.AdManager.AdCompleteEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdContentPauseRequestedEvent">shaka.ads.AdManager.AdContentPauseRequestedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdContentResumeRequestedEvent">shaka.ads.AdManager.AdContentResumeRequestedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdCuePointsChangedEvent">shaka.ads.AdManager.AdCuePointsChangedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdDurationChangedEvent">shaka.ads.AdManager.AdDurationChangedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdFirstQuartileEvent">shaka.ads.AdManager.AdFirstQuartileEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdImpressionEvent">shaka.ads.AdManager.AdImpressionEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdInteractionEvent">shaka.ads.AdManager.AdInteractionEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdLinearChangedEvent">shaka.ads.AdManager.AdLinearChangedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdLoadedEvent">shaka.ads.AdManager.AdLoadedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdMetadataEvent">shaka.ads.AdManager.AdMetadataEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdMidpointEvent">shaka.ads.AdManager.AdMidpointEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdMutedEvent">shaka.ads.AdManager.AdMutedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdPausedEvent">shaka.ads.AdManager.AdPausedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdPlayingEvent">shaka.ads.AdManager.AdPlayingEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdProgressEvent">shaka.ads.AdManager.AdProgressEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdRecoverableErrorEvent">shaka.ads.AdManager.AdRecoverableErrorEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdResumedEvent">shaka.ads.AdManager.AdResumedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdSkippedEvent">shaka.ads.AdManager.AdSkippedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdSkipStateChangedEvent">shaka.ads.AdManager.AdSkipStateChangedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdsLoadedEvent">shaka.ads.AdManager.AdsLoadedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdStartedEvent">shaka.ads.AdManager.AdStartedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdStoppedEvent">shaka.ads.AdManager.AdStoppedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdThirdQuartileEvent">shaka.ads.AdManager.AdThirdQuartileEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AdVolumeChangedEvent">shaka.ads.AdManager.AdVolumeChangedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#.event:AllAdsCompletedEvent">shaka.ads.AdManager.AllAdsCompletedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:AdBreakEndedEvent">shaka.ads.AdManager#AdBreakEndedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:AdBreakReadyEvent">shaka.ads.AdManager#AdBreakReadyEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:AdBreakStartedEvent">shaka.ads.AdManager#AdBreakStartedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:AdInterstitialPreloadedEvent">shaka.ads.AdManager#AdInterstitialPreloadedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:AdInterstitialPreloadEvent">shaka.ads.AdManager#AdInterstitialPreloadEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:ImaAdManagerLoadedEvent">shaka.ads.AdManager#ImaAdManagerLoadedEvent</a></li><li class="access-export"><a href="shaka.ads.AdManager.html#event:ImaStreamManagerLoadedEvent">shaka.ads.AdManager#ImaStreamManagerLoadedEvent</a></li><li class="access-export"><a href="shaka.ads.Utils.html#.event:AD_ERROR">shaka.ads.Utils.AD_ERROR</a></li><li class="access-export"><a href="shaka.cast.CastProxy.html#.event:CastStatusChangedEvent">shaka.cast.CastProxy.CastStatusChangedEvent</a></li><li class="access-export"><a href="shaka.net.NetworkingEngine.html#.event:RetryEvent">shaka.net.NetworkingEngine.RetryEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:AbrStatusChangedEvent">shaka.Player.AbrStatusChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:AdaptationEvent">shaka.Player.AdaptationEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:AudioTrackChangedEvent">shaka.Player.AudioTrackChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:AudioTracksChangedEvent">shaka.Player.AudioTracksChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:BoundaryCrossedEvent">shaka.Player.BoundaryCrossedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:BufferAppending">shaka.Player.BufferAppending</a></li><li class="access-export"><a href="shaka.Player.html#.event:BufferingEvent">shaka.Player.BufferingEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:CanUpdateStartTimeEvent">shaka.Player.CanUpdateStartTimeEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Complete">shaka.Player.Complete</a></li><li class="access-export"><a href="shaka.Player.html#.event:ConfigurationChangedEvent">shaka.Player.ConfigurationChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:DownloadCompleted">shaka.Player.DownloadCompleted</a></li><li class="access-export"><a href="shaka.Player.html#.event:DownloadFailed">shaka.Player.DownloadFailed</a></li><li class="access-export"><a href="shaka.Player.html#.event:DownloadHeadersReceived">shaka.Player.DownloadHeadersReceived</a></li><li class="access-export"><a href="shaka.Player.html#.event:DrmSessionUpdateEvent">shaka.Player.DrmSessionUpdateEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:EmsgEvent">shaka.Player.EmsgEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ErrorEvent">shaka.Player.ErrorEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ExpirationUpdatedEvent">shaka.Player.ExpirationUpdatedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:FirstQuartile">shaka.Player.FirstQuartile</a></li><li class="access-export"><a href="shaka.Player.html#.event:GapJumpedEvent">shaka.Player.GapJumpedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:KeyStatusChanged">shaka.Player.KeyStatusChanged</a></li><li class="access-export"><a href="shaka.Player.html#.event:LicenseRenewalEvent">shaka.Player.LicenseRenewalEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:LoadedEvent">shaka.Player.LoadedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:LoadingEvent">shaka.Player.LoadingEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ManifestParsedEvent">shaka.Player.ManifestParsedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ManifestUpdatedEvent">shaka.Player.ManifestUpdatedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:MediaQualityChangedEvent">shaka.Player.MediaQualityChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:MediaSourceRecoveredEvent">shaka.Player.MediaSourceRecoveredEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:MetadataAddedEvent">shaka.Player.MetadataAddedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:MetadataEvent">shaka.Player.MetadataEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Midpoint">shaka.Player.Midpoint</a></li><li class="access-export"><a href="shaka.Player.html#.event:NoSpatialVideoInfoEvent">shaka.Player.NoSpatialVideoInfoEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ProducerReferenceTimeEvent">shaka.Player.ProducerReferenceTimeEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ProgramInformationEvent">shaka.Player.ProgramInformationEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:RateChangeEvent">shaka.Player.RateChangeEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Scte35AddedEvent">shaka.Player.Scte35AddedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Scte35EnterEvent">shaka.Player.Scte35EnterEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Scte35ExitEvent">shaka.Player.Scte35ExitEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:SegmentAppended">shaka.Player.SegmentAppended</a></li><li class="access-export"><a href="shaka.Player.html#.event:SessionDataEvent">shaka.Player.SessionDataEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:SpatialVideoInfoEvent">shaka.Player.SpatialVideoInfoEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:StallDetectedEvent">shaka.Player.StallDetectedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:Started">shaka.Player.Started</a></li><li class="access-export"><a href="shaka.Player.html#.event:StateChanged">shaka.Player.StateChanged</a></li><li class="access-export"><a href="shaka.Player.html#.event:StateChangeEvent">shaka.Player.StateChangeEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:StreamingEvent">shaka.Player.StreamingEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:TextChangedEvent">shaka.Player.TextChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:ThirdQuartile">shaka.Player.ThirdQuartile</a></li><li class="access-export"><a href="shaka.Player.html#.event:TimelineChangedEvent">shaka.Player.TimelineChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:TimelineRegionAddedEvent">shaka.Player.TimelineRegionAddedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:TimelineRegionEnterEvent">shaka.Player.TimelineRegionEnterEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:TimelineRegionExitEvent">shaka.Player.TimelineRegionExitEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:TracksChangedEvent">shaka.Player.TracksChangedEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:UnloadingEvent">shaka.Player.UnloadingEvent</a></li><li class="access-export"><a href="shaka.Player.html#.event:VariantChangedEvent">shaka.Player.VariantChangedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:CaptionSelectionUpdatedEvent">shaka.ui.Controls.CaptionSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:CastStatusChangedEvent">shaka.ui.Controls.CastStatusChangedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:ChaptersUpdatedEvent">shaka.ui.Controls.ChaptersUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:ErrorEvent">shaka.ui.Controls.ErrorEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:LanguageSelectionUpdatedEvent">shaka.ui.Controls.LanguageSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:ResolutionSelectionUpdatedEvent">shaka.ui.Controls.ResolutionSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:SubMenuCloseEvent">shaka.ui.Controls.SubMenuCloseEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:SubMenuOpenEvent">shaka.ui.Controls.SubMenuOpenEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:TimeAndSeekRangeUpdatedEvent">shaka.ui.Controls.TimeAndSeekRangeUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#.event:UIUpdatedEvent">shaka.ui.Controls.UIUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:CaptionSelectionUpdatedEvent">shaka.ui.Controls#CaptionSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:CastStatusChangedEvent">shaka.ui.Controls#CastStatusChangedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:ChaptersUpdatedEvent">shaka.ui.Controls#ChaptersUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:ErrorEvent">shaka.ui.Controls#ErrorEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:LanguageSelectionUpdatedEvent">shaka.ui.Controls#LanguageSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:ResolutionSelectionUpdatedEvent">shaka.ui.Controls#ResolutionSelectionUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:SubMenuOpenEvent">shaka.ui.Controls#SubMenuOpenEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:TimeAndSeekRangeUpdatedEvent">shaka.ui.Controls#TimeAndSeekRangeUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:UIUpdatedEvent">shaka.ui.Controls#UIUpdatedEvent</a></li><li class="access-export"><a href="shaka.ui.Controls.html#event:VRStatusChangedEvent">shaka.ui.Controls#VRStatusChangedEvent</a></li><li class="access-export"><a href="shaka.ui.Localization.html#.event:LocaleChangedEvent">shaka.ui.Localization.LocaleChangedEvent</a></li><li class="access-export"><a href="shaka.ui.Localization.html#.event:MissingLocalizationsEvent">shaka.ui.Localization.MissingLocalizationsEvent</a></li><li class="access-export"><a href="shaka.ui.Localization.html#.event:UnknownLocalesEvent">shaka.ui.Localization.UnknownLocalesEvent</a></li></ul>
 </nav>
 
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc/jsdoc">JSDoc 3.6.10</a> on Tue Dec 22 2026 11:39:51 GMT+0000 (Coordinated Universal Time)
+    Documentation generated by <a href="https://github.com/jsdoc/jsdoc">JSDoc 3.6.10</a> on Wed Dec 23 2026 12:50:34 GMT+0000 (Coordinated Universal Time)
 </footer>
 
 <script> initShowWidget(); </script>

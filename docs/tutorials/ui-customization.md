@@ -88,9 +88,10 @@ The following elements can be added to the UI bar using this configuration value
   The button is visible only if the content has at least one text track.
 * captions-size: adds a button that controls the size of the captions.
   The button is visible only if the content has at least one text track.
-* captions-font-family: adds a button that controls the font family of the
-  captions. The button is visible only if the content has at least one text
-  track.
+* captions-font-family: adds a button that controls the font style of the
+  captions (its font family and font variant), with the options of
+  `captionsFontStyles`. The button is visible only if the content has at
+  least one text track.
 * captions-font-color: adds a button that controls the font color of the
   captions. The button is visible only if the content has at least one text
   track.
@@ -103,6 +104,12 @@ The following elements can be added to the UI bar using this configuration value
 * captions-background-opacity: adds a button that controls the background
   opacity of the captions. The button is visible only if the content has at
   least one text track.
+* captions-window-color: adds a button that controls the color of the window
+  behind the captions. The button is visible only if the content has at least
+  one text track.
+* captions-window-opacity: adds a button that controls the opacity of the
+  window behind the captions. The button is visible only if the content has at
+  least one text track.
 * captions-character-edge-style: adds a button that controls the style of the
   edges of the characters of the captions (drop shadow, raised, depressed or
   outline). The button is visible only if the content has at least one text
@@ -110,9 +117,9 @@ The following elements can be added to the UI bar using this configuration value
 * captions-style: adds a menu group with the elements listed in the
   `captionsStyleElements` configuration, by default captions-font-family,
   captions-font-color, captions-size, captions-background-color,
-  captions-background-opacity, captions-character-edge-style,
-  captions-font-opacity, captions-position and captions-style-reset. The group
-  is visible only if one of them is.
+  captions-background-opacity, captions-window-color, captions-window-opacity,
+  captions-character-edge-style, captions-font-opacity, captions-position and
+  captions-style-reset. The group is visible only if one of them is.
 * captions-settings: adds a menu group with the captions and captions-style
   elements. The group is visible only if one of them is, and shows the current
   text track.
@@ -166,9 +173,10 @@ The following buttons can be added to the overflow menu:
   The button is visible only if the content has at least one text track.
 * captions-size: adds a button that controls the size of the captions.
   The button is visible only if the content has at least one text track.
-* captions-font-family: adds a button that controls the font family of the
-  captions. The button is visible only if the content has at least one text
-  track.
+* captions-font-family: adds a button that controls the font style of the
+  captions (its font family and font variant), with the options of
+  `captionsFontStyles`. The button is visible only if the content has at
+  least one text track.
 * captions-font-color: adds a button that controls the font color of the
   captions. The button is visible only if the content has at least one text
   track.
@@ -181,6 +189,12 @@ The following buttons can be added to the overflow menu:
 * captions-background-opacity: adds a button that controls the background
   opacity of the captions. The button is visible only if the content has at
   least one text track.
+* captions-window-color: adds a button that controls the color of the window
+  behind the captions. The button is visible only if the content has at least
+  one text track.
+* captions-window-opacity: adds a button that controls the opacity of the
+  window behind the captions. The button is visible only if the content has at
+  least one text track.
 * captions-character-edge-style: adds a button that controls the style of the
   edges of the characters of the captions (drop shadow, raised, depressed or
   outline). The button is visible only if the content has at least one text
@@ -188,16 +202,17 @@ The following buttons can be added to the overflow menu:
 * captions-style: adds a menu group with the elements listed in the
   `captionsStyleElements` configuration, by default captions-font-family,
   captions-font-color, captions-size, captions-background-color,
-  captions-background-opacity, captions-character-edge-style,
-  captions-font-opacity, captions-position and captions-style-reset. The group
-  is visible only if one of them is.
+  captions-background-opacity, captions-window-color, captions-window-opacity,
+  captions-character-edge-style, captions-font-opacity, captions-position and
+  captions-style-reset. The group is visible only if one of them is.
 * captions-settings: adds a menu group with the captions and captions-style
   elements. The group is visible only if one of them is, and shows the current
   text track.
 * captions-style-reset: adds a button that restores the default style of the
   captions (font family, font color, font opacity, size, background color,
-  background opacity, character edge style and position). The button is visible only if the content has at
-  least one text track.
+  background opacity, window color, window opacity, character edge style and
+  position), as given by the `captionsStyleDefaults` configuration. The button
+  is visible only if the content has at least one text track.
 * queue: adds a button that opens a menu listing all items in the playback queue.
   Each item displays its title and, if available, a poster thumbnail. The currently
   playing item is highlighted with a checkmark. The button is visible only if there
@@ -320,6 +335,9 @@ customized with `addSeekBar` boolean and `bigButtons` in the config.
 UI layout can be reconfigured at any point after it's been created.
 Please note that custom layouts might need CSS adjustments to look good.
 
+Set `enableSeekBarWheel` to `true` to seek with the mouse wheel over the seek bar.
+It defaults to `false` so the wheel can scroll the page.
+
 #### Changing seek bar progress colors
 The seek bar consists of three segments: past (already played part of the presentation),
 future-buffered and future-unbuffered.
@@ -377,6 +395,62 @@ const config = {
 }
 ui.configure(config);
 ```
+
+#### Configuring the font styles of the captions
+The `captions-font-family` menu offers the font styles in `captionsFontStyles`.
+By default, they are "Default" (the font of the subtitles) followed by the font
+styles of YouTube: monospaced serif, proportional serif, monospaced sans-serif,
+proportional sans-serif, casual, cursive and small capitals.  Each entry sets
+`textDisplayer.fontFamily` and `textDisplayer.fontVariant`, and can have a
+`label`.  Without a label, the presets of `shaka.config.FontFamily` are shown by
+their localized name, and other font families by their first font.
+
+The presets can be removed, and fonts given by the application can be added:
+
+```js
+player.addFont('OpenDyslexic', 'https://example.com/opendyslexic.woff2');
+const config = {
+  'captionsFontStyles': [
+    {fontFamily: shaka.config.FontFamily.DEFAULT},
+    {fontFamily: shaka.config.FontFamily.PROPORTIONAL_SANS_SERIF},
+    {
+      fontFamily: shaka.config.FontFamily.SMALL_CAPITALS,
+      fontVariant: 'small-caps',
+    },
+    {fontFamily: 'OpenDyslexic, sans-serif'},
+    {fontFamily: '"Atkinson Hyperlegible", sans-serif', label: 'Atkinson'},
+  ],
+}
+ui.configure(config);
+```
+
+#### Configuring the default style of the captions
+The `captions-style-reset` button restores the style in
+`captionsStyleDefaults`.  It holds settings of the `textDisplayer`
+configuration of the player, and only the style settings are used: font scale
+factor, position area, font family, font variant, font color, font opacity,
+background color, background opacity, window color, window opacity and
+character edge style.  A style setting that is not given is restored to the
+default value of the player.  By default, `captionsStyleDefaults` is empty, so
+the button restores the default style of the player.
+
+The UI does not apply this style when it starts, so give it to the player too:
+
+```js
+ui.configure({
+  'captionsStyleDefaults': {
+    fontColor: '#fff',
+    backgroundOpacity: 0,
+    characterEdgeStyle: shaka.config.CharacterEdgeStyle.OUTLINE,
+  },
+});
+player.configure({
+  textDisplayer: ui.getConfiguration().captionsStyleDefaults,
+});
+```
+
+The style menus show the colors of their presets, like `'#fff'`, by their
+localized name, and other colors as they are given.
 
 #### Creating custom elements and adding them to the UI
 It's possible to add custom application-specific buttons to the UI.

@@ -274,6 +274,7 @@ module.exports = (config) => {
       {pattern: 'test/test/assets/dv-p8-1-hevc/*', included: false},
       {pattern: 'test/test/assets/dv-p8-4-hevc/*', included: false},
       {pattern: 'test/test/assets/hls-aes-256/*', included: false},
+      {pattern: 'test/test/assets/hls-audio-only-variant/*', included: false},
       {pattern: 'test/test/assets/hls-chapters/*', included: false},
       {pattern: 'test/test/assets/hls-gap/*', included: false},
       {pattern: 'test/test/assets/hls-iframe-only/*', included: false},
@@ -298,7 +299,11 @@ module.exports = (config) => {
       {pattern: 'test/test/assets/hls-ts-b-frames/*', included: false},
       {pattern: 'test/test/assets/hls-ts-ec3/*', included: false},
       {pattern: 'test/test/assets/hls-ts-h264/*', included: false},
+      // eslint-disable-next-line @stylistic/max-len
+      {pattern: 'test/test/assets/hls-ts-h264-gop-spans-segments/*', included: false},
       {pattern: 'test/test/assets/hls-ts-h265/*', included: false},
+      // eslint-disable-next-line @stylistic/max-len
+      {pattern: 'test/test/assets/hls-ts-h265-gop-spans-segments/*', included: false},
       {pattern: 'test/test/assets/hls-ts-mp3/*', included: false},
       {pattern: 'test/test/assets/hls-ts-muxed-aac-h264/*', included: false},
       // eslint-disable-next-line @stylistic/max-len

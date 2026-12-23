@@ -115,8 +115,23 @@ ui.configure(config);
 2. Content is automatically treated as VR if it fits the following criteria:
  - HLS or DASH manifest
  - fMP4 segments
- - Init segment contains `prji` and `hfov` boxes
+ - Init segment contains `prji` and `hfov` boxes (Apple), or an `sv3d` box
+   with an `equi` projection (Spatial Media, 180° or 360°)
 
+
+Stereo content that stores both eyes in each frame is detected from the `st3d`
+box of the init segment (Spatial Media).  For content that does not signal it,
+set `defaultVrStereoLayout` to `'top-bottom'` or `'left-right'`.  The
+stereoscopic mode then displays the view of each eye on its own half of the
+screen, and the mono mode displays the left eye view.  MV-HEVC content, such
+as Apple Immersive Video or spatial video, stores each eye as a separate view
+of the bitstream; the browser decodes a single view, so it is displayed as
+mono.
+
+While VR content is displayed, a pad below the top controls turns the view
+while one of its arrows is held, and resets it with the button in the
+middle.  It is shown by default on desktop browsers; set `enableVrPad` to
+`false` to hide it, or to `true` to show it on other devices.
 
 If you want the VR to be rendered outside of the main container, add the
 `data-shaka-player-vr-canvas` tag to a canvas element on the page.
@@ -285,6 +300,8 @@ override the UI language with the lang= parameter.
 * `p`: Activate picture in picture. If picture in picture mode is enabled, press P again.
 * `>`: Speed up the video playback rate.
 * `<`: Slow down the video playback rate.
+* `w`/`a`/`s`/`d`: Look up, left, down or right while VR content is displayed. Hold the key to keep turning the view; two keys can be held together.
+* `+`/`-`: Zoom in or out while VR content is displayed.
 
 
 #### Stream configuration for Displaying Title in the UI

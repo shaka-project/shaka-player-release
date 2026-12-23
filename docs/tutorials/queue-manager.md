@@ -109,6 +109,50 @@ preloads the next item, so no manifest, segment or licence request is wasted.
 It defaults to `true`.  The UI exposes it as the `'autoplay'` element, a switch
 in the control panel.
 
+To give the user a few seconds to stay on the current item, like an "Up next"
+countdown, set `autoPlayNextDelay`:
+
+```js
+player.configure('queue.autoPlayNextDelay', 10);
+
+let nextIndex = -1;
+
+queueManager.addEventListener('autoplaynextscheduled', (event) => {
+  nextIndex = event.itemIndex;
+  const next = queueManager.getItems()[nextIndex];
+  showUpNext(next.metadata, event.delay);  // Your own countdown UI
+});
+
+queueManager.addEventListener('autoplaynextcancelled', hideUpNext);
+queueManager.addEventListener('currentitemchanged', hideUpNext);
+
+cancelButton.onclick = () => queueManager.cancelAutoPlayNext();
+playNowButton.onclick = () => queueManager.playItem(nextIndex);
+```
+
+When the current item ends, the queue fires `autoplaynextscheduled` and waits
+`autoPlayNextDelay` seconds before playing the next item.  The advance is
+cancelled by `cancelAutoPlayNext()`, by seeking or unloading the current item,
+by turning off `autoPlayNext`, by `removeAllItems()`, and by playing any item
+other than the next one.  Repeating the current item (`RepeatMode.SINGLE`, or
+`RepeatMode.ALL` with a single item) is never delayed.  `autoPlayNextDelay`
+defaults to `NaN`, which is unset: without the UI, the queue advances
+immediately, as with `0`.
+
+The UI shows this countdown out of the box, with the title and poster from the
+item's `metadata` and buttons to cancel it or to play the item right away.  To
+give the user time to cancel, while `autoPlayNextDelay` is unset, the UI
+modifies the player configuration to set it to 10 seconds.  A delay set
+explicitly in the player configuration always takes precedence, to change the
+length of the countdown, or to advance immediately with `0`:
+
+```js
+player.configure('queue.autoPlayNextDelay', 5);
+```
+
+Set the UI option `showUpNext` to `false` to advance immediately, or to show
+your own countdown instead.
+
 
 #### Preloading Adjacent Items
 
@@ -162,6 +206,8 @@ queueManager.addEventListener('itemsremoved', () => {
 | `currentitemchanged` | `playItem()` is called with a different index than the current one. |
 | `itemsinserted` | `insertItems()` is called. |
 | `itemsremoved` | `removeAllItems()` is called. |
+| `autoplaynextscheduled` | The current item ends and the queue will advance after `autoPlayNextDelay`.  The event has `itemIndex` and `delay`. |
+| `autoplaynextcancelled` | A pending advance is cancelled before it happens. |
 
 
 #### Adding Extra Tracks per Item

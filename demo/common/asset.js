@@ -15,6 +15,7 @@ goog.provide('ShakaDemoAssetInfo');
 /**
  * @param {string} key
  * @return {boolean}
+ * @private
  */
 function shakaDemoIsBlockedKey_(key) {
   return key == '__proto__' || key == 'constructor' || key == 'prototype';
@@ -92,6 +93,10 @@ const ShakaDemoAssetInfo = class {
     this.extraConfig = null;
     /** @type {?Object} */
     this.extraUiConfig = null;
+    /** @type {?Array<string>} */
+    this.msfNamespaces = null;
+    /** @type {?string} */
+    this.msfCatalogTrackName = null;
     /** @type {?string} */
     this.adTagUri = null;
     /** @type {?string} */
@@ -132,6 +137,16 @@ const ShakaDemoAssetInfo = class {
     this.storeCallback;
     /** @type {?function()} */
     this.unstoreCallback;
+    /** @type {?function()} */
+    this.pauseCallback;
+    /** @type {?function()} */
+    this.resumeCallback;
+    /**
+     * The offline URI of the content while it is being downloaded, once it is
+     * known.
+     * @type {?string}
+     */
+    this.downloadingOfflineUri = null;
     /** @type {?shaka.extern.StoredContent} */
     this.storedContent;
     /** @type {number} */
@@ -762,6 +777,21 @@ const ShakaDemoAssetInfo = class {
       }
     }
 
+    if (this.msfNamespaces || this.msfCatalogTrackName) {
+      // Copy the objects, to avoid modifying the extra config.
+      const manifest = /** @type {!Object} */(
+        Object.assign({}, config.manifest));
+      const msf = /** @type {!Object} */(Object.assign({}, manifest['msf']));
+      if (this.msfNamespaces) {
+        msf['namespaces'] = this.msfNamespaces;
+      }
+      if (this.msfCatalogTrackName) {
+        msf['catalogTrackName'] = this.msfCatalogTrackName;
+      }
+      manifest['msf'] = msf;
+      config.manifest = /** @type {?} */(manifest);
+    }
+
     let licenseServers = this.licenseServers;
     // PR license servers may require a different URL for offline.
     if (forStorage && this.offlineLicenseServers.size) {
@@ -814,7 +844,15 @@ const ShakaDemoAssetInfo = class {
 
   /** @return {boolean} */
   isStored() {
-    return this.storedContent != null;
+    return this.storedContent != null && !this.storedContent.isIncomplete;
+  }
+
+  /**
+   * @return {boolean} Whether the asset was partially stored, and its download
+   *   can be resumed.
+   */
+  isPartiallyStored() {
+    return this.storedContent != null && this.storedContent.isIncomplete;
   }
 
   /** @return {!ShakaDemoAssetInfo} */

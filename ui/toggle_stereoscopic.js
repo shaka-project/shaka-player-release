@@ -36,7 +36,7 @@ shaka.ui.ToggleStereoscopicButton = class extends shaka.ui.Element {
     this.toggleStereoscopicButton_.classList.add(
         'shaka-toggle-stereoscopic-button');
     this.toggleStereoscopicButton_.classList.add('shaka-tooltip');
-    this.toggleStereoscopicButton_.ariaPressed = 'false';
+    shaka.ui.Utils.setPressed(this.toggleStereoscopicButton_, false);
 
     /** @private {!shaka.ui.Icon} */
     this.toggleStereoscopicIcon_ = new shaka.ui.Icon(
@@ -67,21 +67,34 @@ shaka.ui.ToggleStereoscopicButton = class extends shaka.ui.Element {
         return;
       }
       vr.toggleStereoscopicMode();
-      this.toggleStereoscopicButton_.ariaPressed =
-          vr.isStereoscopicModeEnabled() ? 'true' : 'false';
+    });
+
+    // The mode can also change through the API, or when the VR view is
+    // recreated for new content.
+    this.eventManager.listen(vr, 'stereoscopicmodechanged', () => {
+      this.updatePressed_();
     });
 
     this.eventManager.listen(vr, 'vrstatuschanged', () => {
       this.checkAvailability();
+      this.updatePressed_();
     });
 
     this.checkAvailability();
+    this.updatePressed_();
   }
 
   /** @override */
   checkAvailability() {
     shaka.ui.Utils.setDisplay(this.toggleStereoscopicButton_,
         this.controls.isPlayingVR() && !this.isSubMenuOpened);
+  }
+
+  /** @private */
+  updatePressed_() {
+    const vr = this.controls.getVR();
+    shaka.ui.Utils.setPressed(this.toggleStereoscopicButton_,
+        vr.isPlayingVR() && vr.isStereoscopicModeEnabled());
   }
 
   /** @override */
@@ -105,8 +118,15 @@ shaka.ui.ToggleStereoscopicButton.Factory = class {
   }
 };
 
+/**
+ * @private
+ * @const
+ */
+shaka.ui.ToggleStereoscopicButton.factory_ =
+  new shaka.ui.ToggleStereoscopicButton.Factory();
+
 shaka.ui.OverflowMenu.registerElement(
-    'toggle_stereoscopic', new shaka.ui.ToggleStereoscopicButton.Factory());
+    'toggle_stereoscopic', shaka.ui.ToggleStereoscopicButton.factory_);
 
 shaka.ui.Controls.registerElement(
-    'toggle_stereoscopic', new shaka.ui.ToggleStereoscopicButton.Factory());
+    'toggle_stereoscopic', shaka.ui.ToggleStereoscopicButton.factory_);

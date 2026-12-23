@@ -74,7 +74,7 @@
   background-color: var(--shaka-bg-solid);
 
   .shaka-text-container,
-  .shaka-speech-to-text-container {
+  .shaka-vr-text-mirror {
     /* In fullscreen mode, the text displayer's font size should be relative to
      * the either window height or width (whichever is smaller), instead of a
      * fixed size. */
@@ -151,6 +151,40 @@
   /* Make sure pointer events can reach the video element in the case of native
    * controls. */
   pointer-events: none;
+}
+
+/* The frames of VR content hold the whole sphere, or the views of both eyes,
+ * so their aspect ratio is not the one of the view.  Without it, a top-bottom
+ * stereo video would make the container twice as tall as it is wide.  This
+ * only applies when the size of the video is not set by the application. */
+.shaka-vr-video {
+  aspect-ratio: 16 / 9;
+}
+
+/* In the stereoscopic mode of VR content, each eye displays its view in one
+ * half of the video container.  The text container takes the half of the left
+ * eye, and its copy the half of the right eye.  VRManager shifts both towards
+ * each other, so that the text appears in front of the video. */
+.shaka-vr-stereo-text {
+  > .shaka-text-container {
+    /* Also with right-to-left text, where "right" would win over "left". */
+    right: auto;
+    left: 0;
+    width: 50%;
+  }
+
+  > .shaka-vr-text-mirror {
+    right: auto;
+    left: 50%;
+    width: 50%;
+  }
+}
+
+/* While VR content is displayed, dragging or pinching the controls container
+ * moves or zooms the view instead of panning or zooming the page.  Scrollable
+ * menus inside it still scroll. */
+.shaka-vr-gestures {
+  touch-action: none;
 }
 
 /* Container for controls positioned at the top of the video container:
@@ -608,7 +642,7 @@
 }
 
 .shaka-text-container,
-.shaka-speech-to-text-container {
+.shaka-vr-text-mirror {
   .absolute-position();
 
   /* Make sure the text container doesn't steal pointer events from another
@@ -642,10 +676,24 @@
 }
 
 .shaka-controls-container[shown="true"] ~ .shaka-text-container,
-.shaka-controls-container[shown="true"] ~ .shaka-speech-to-text-container {
+.shaka-controls-container[shown="true"] ~ .shaka-vr-text-mirror {
   /* Disable the transition delay when moving the captions up, so that the
    * controls don't appear over the captions. */
   transition-delay: 0ms;
+}
+
+/* The poster shown while only the audio of a video is played, e.g. after
+ * falling back to an audio-only variant at very low bandwidths. */
+.shaka-audio-only-poster {
+  .absolute-position();
+  .fill-container();
+  .hide-when-shaka-controls-disabled();
+
+  background-color: #000;
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: center;
+  pointer-events: none;
 }
 
 /* The buffering spinner. */
@@ -686,5 +734,56 @@
 
   * {
     cursor: none !important;
+  }
+}
+
+/* In forced colors mode (e.g. Windows high contrast), the colors of the
+ * controls are forced to the user's palette, but the video behind them is
+ * not.  Text gets an opaque backplate from the browser, but icons don't, so
+ * give the controls an opaque background to keep them legible.  The top
+ * panel is often empty, so only its buttons get a background. */
+@media (forced-colors: active) {
+  /* The bottom controls don't fade out with the controls (only their
+   * children do), so only paint them while the controls are shown. */
+  .shaka-controls-container[shown="true"] .shaka-bottom-controls,
+  .shaka-controls-container[casting="true"] .shaka-bottom-controls,
+  .shaka-controls-top-button-panel > button {
+    background-color: Canvas;
+  }
+
+  .shaka-big-buttons-container button {
+    background-color: Canvas;
+    outline: 1px solid CanvasText;
+  }
+}
+
+/* Shown at the top of the video while holding the space key speeds up the
+ * playback.  See holdToSpeedUpRate. */
+.shaka-speed-up-indicator {
+  .absolute-position();
+  .hide-when-shaka-controls-disabled();
+
+  top: 5%;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.shaka-speed-up-label {
+  display: flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-radius: 16px;
+  background: rgba(0, 0, 0, 60%);
+  color: white;
+  font-size: 14px;
+
+  svg {
+    width: 20px;
+    height: 20px;
+    margin-left: 4px;
+    fill: currentcolor;
   }
 }

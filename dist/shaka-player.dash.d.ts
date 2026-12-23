@@ -384,6 +384,28 @@ declare namespace shaka {
      */
     isLive ( ) : boolean ;
     /**
+     * Check if only audio is being played, i.e. the current variant has no
+     * video.  This is the case for audio-only content (see
+     * <code>isAudioOnly()</code>), but also when only the audio of content with
+     * video is played, e.g. adaptation falls back to an audio-only variant of an
+     * HLS master playlist at very low bandwidths, or it was selected.
+     * <p>
+     * With src= or remote playback, the content and what is played can't be
+     * told apart, so this is the same as <code>isAudioOnly()</code>.
+     */
+    isPlayingAudioOnly ( ) : boolean ;
+    /**
+     * Check if only video is being played, i.e. the current variant has no
+     * audio, neither as a separate stream nor muxed into the video stream.  This
+     * is the case for video-only content (see <code>isVideoOnly()</code>), but
+     * also when only the video of content with audio is played, e.g. a
+     * video-only variant of an HLS master playlist was selected.
+     * <p>
+     * With src= or remote playback, the content and what is played can't be
+     * told apart, so this is the same as <code>isVideoOnly()</code>.
+     */
+    isPlayingVideoOnly ( ) : boolean ;
+    /**
      * Indicate if we are using remote playback.
      */
     isRemotePlayback ( ) : boolean ;
@@ -641,6 +663,7 @@ declare namespace shaka.abr {
     segmentDownloaded (deltaTimeMs : number , numBytes : number , allowSwitch : boolean , request ? : shaka.extern.Request , context ? : shaka.extern.RequestContext ) : any ;
     setCmsdManager (cmsdManager : any ) : any ;
     setMediaElement (mediaElement : any ) : any ;
+    setPlayerInterface (playerInterface : any ) : any ;
     setVariants (variants : any , isLowLatency : any ) : any ;
     stop ( ) : any ;
     trySuggestStreams ( ) : any ;
@@ -714,19 +737,24 @@ declare namespace shaka.config {
   /**
    * Preset font families for the subtitles.  Each value is a CSS
    * <code>font-family</code> that lists several fonts, so a similar one is
-   * found on every platform.
+   * found on every platform.  They are the font families of the subtitles of
+   * YouTube.
    */
   /**
    * Preset font families for the subtitles.  Each value is a CSS
    * <code>font-family</code> that lists several fonts, so a similar one is
-   * found on every platform.
+   * found on every platform.  They are the font families of the subtitles of
+   * YouTube.
    */
   enum FontFamily {
+    CASUAL = '\"Comic Sans MS\", Impact, Handlee, fantasy' ,
+    CURSIVE = '\"Monotype Corsiva\", \"URW Chancery L\", \"Apple Chancery\", \"Dancing Script\", cursive' ,
     DEFAULT = '' ,
     MONOSPACED_SANS_SERIF = '\"Deja Vu Sans Mono\", \"Lucida Console\", Monaco, Consolas, \"PT Mono\", monospace' ,
     MONOSPACED_SERIF = '\"Courier New\", Courier, \"Nimbus Mono L\", \"Cutive Mono\", monospace' ,
     PROPORTIONAL_SANS_SERIF = 'Roboto, Arial, Helvetica, Verdana, \"PT Sans Caption\", sans-serif' ,
     PROPORTIONAL_SERIF = '\"Times New Roman\", Times, Georgia, Cambria, \"PT Serif Caption\", serif' ,
+    SMALL_CAPITALS = 'Arial, Helvetica, Verdana, \"Marcellus SC\", sans-serif' ,
   }
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/dist/shaka-player.dash.externs.js
@@ -737,6 +765,7 @@ declare namespace shaka.config {
     DRAFT_20 = 'draft-20' ,
     DRAFT_21 = 'draft-21' ,
     DRAFT_22 = 'draft-22' ,
+    DRAFT_23 = 'draft-23' ,
   }
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/dist/shaka-player.dash.externs.js
@@ -1232,9 +1261,8 @@ declare namespace shaka.media {
      * element. Returns null if we do not find a segment at the
      * requested time.
      * The first segment returned by the iterator _MUST_ be an independent
-     * segment.  Assumes that only partial references can be dependent, based on
-     * RFC 8216 rev 13, section 8.1: "Each (non-Partial) Media Segment in a Media
-     * Playlist will contain at least one independent frame."
+     * segment, unless allowNonIndependent is true. Full references can also
+     * be dependent, for example when an MSF object contains a single frame.
      */
     getIteratorForTime (time : number , allowNonIndependent ? : boolean , reverse ? : boolean ) : shaka.media.SegmentIterator | null ;
     getNumEvicted ( ) : any ;
@@ -1619,8 +1647,9 @@ declare namespace shaka.net {
      * replaced, unless the existing plugin is of higher priority.
      * If no priority is provided, this defaults to the highest priority of
      * APPLICATION.
+     * @param streamingSupport Whether the plugin passes the data to the request's streamDataCallback while it is downloaded.  Low latency optimizations that need it are only used with such a plugin.
      */
-    static registerScheme (scheme : string , plugin : shaka.extern.SchemePlugin , priority ? : number , progressSupport ? : boolean ) : void ;
+    static registerScheme (scheme : string , plugin : shaka.extern.SchemePlugin , priority ? : number , progressSupport ? : boolean , streamingSupport ? : boolean ) : void ;
     /**
      * Removes a scheme plugin.
      */
@@ -2113,6 +2142,24 @@ declare namespace shaka.text {
      */
     region : shaka.text.CueRegion | null ;
     /**
+     * The alignment of ruby annotations and their bases, as a CSS ruby-align
+     * value, or an empty string for the default alignment of the browser.
+     */
+    rubyAlign : string ;
+    /**
+     * The position of a ruby annotation, or of the annotations of a ruby
+     * annotation container, relative to the line of their base.  Null for the
+     * default position of the browser.
+     */
+    rubyPosition : shaka.text.Cue.rubyPosition | null ;
+    /**
+     * The space reserved for ruby annotations on each line of the cue, as a
+     * position, which is "before", "after", "both" or "outside", followed by
+     * the font size of the annotations, like "outside 50%".  An empty string
+     * reserves no space.
+     */
+    rubyReserve : string ;
+    /**
      * Used to indicate the type of ruby tag that should be used when rendering
      * the cue. Valid values: ruby, rp, rt.
      */
@@ -2151,6 +2198,12 @@ declare namespace shaka.text {
      * Text stroke width as a CSS stroke-width value.
      */
     textStrokeWidth : string ;
+    /**
+     * The bidirectional embedding level of the cue, as a CSS unicode-bidi
+     * value: "embed", "bidi-override", "isolate", or an empty string to not
+     * open an additional level.
+     */
+    unicodeBidi : string ;
     /**
      * The visibility of the cue: "visible", "hidden", or an empty string to
      * inherit the visibility of the parent cue, so that a top-level cue is
@@ -2286,6 +2339,24 @@ declare namespace shaka.text.Cue {
     CENTER = 'center' ,
     LEFT = 'line-left' ,
     RIGHT = 'line-right' ,
+  }
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/dist/shaka-player.dash.externs.js
+declare namespace shaka.text.Cue {
+  /**
+   * The positions of ruby annotations.  Before and after are relative to the
+   * block progression of the line, and outside is before on the first line of
+   * a paragraph and after on its other lines.
+   */
+  /**
+   * The positions of ruby annotations.  Before and after are relative to the
+   * block progression of the line, and outside is before on the first line of
+   * a paragraph and after on its other lines.
+   */
+  enum rubyPosition {
+    AFTER = 'after' ,
+    BEFORE = 'before' ,
+    OUTSIDE = 'outside' ,
   }
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/dist/shaka-player.dash.externs.js
@@ -2932,6 +3003,9 @@ declare namespace shaka.util.Error {
     CANNOT_ADD_EXTERNAL_TEXT_TO_LIVE_STREAM = 4033.0 ,
     CANNOT_ADD_EXTERNAL_TEXT_TO_SRC_EQUALS = 2012.0 ,
     CANNOT_ADD_EXTERNAL_THUMBNAILS_TO_LIVE_STREAM = 4045.0 ,
+    CANNOT_REMOVE_ORPHANS_WHILE_STORING = 9018.0 ,
+    CANNOT_RESUME_CHANGED_CONTENT = 9020.0 ,
+    CANNOT_RESUME_WHILE_STORING = 9019.0 ,
     CANNOT_STORE_LIVE_OFFLINE = 9005.0 ,
     CAST_API_UNAVAILABLE = 8000.0 ,
     CAST_CANCELED_BY_USER = 8004.0 ,
@@ -3048,6 +3122,7 @@ declare namespace shaka.util.Error {
     RESPONSE_FILTER_ERROR = 1007.0 ,
     RESTRICTIONS_CANNOT_BE_MET = 4012.0 ,
     SEGMENT_MISSING = 1011.0 ,
+    SEGMENT_NOT_STORED = 9021.0 ,
     SERVER_CERTIFICATE_REQUEST_FAILED = 6017.0 ,
     SERVER_CERTIFICATE_REQUIRED = 6015.0 ,
     SRC_EQUALS_PRELOAD_NOT_SUPPORTED = 7005.0 ,
@@ -3068,6 +3143,7 @@ declare namespace shaka.util.Error {
     UNEXPECTED_CAST_ERROR = 8003.0 ,
     UNEXPECTED_TEST_REQUEST = 1009.0 ,
     UNSUPPORTED_EXTERNAL_THUMBNAILS_URI = 2017.0 ,
+    UNSUPPORTED_PROTOBUF_DATA = 3026.0 ,
     UNSUPPORTED_SCHEME = 1000.0 ,
     VAST_INVALID_XML = 10007.0 ,
     VIDEO_ERROR = 3016.0 ,
@@ -3776,6 +3852,10 @@ declare namespace shaka.extern {
      */
     setMediaElement (mediaElement : HTMLMediaElement | null ) : any ;
     /**
+     * Set the player interface the buffer length and position
+     */
+    setPlayerInterface (playerInterface : shaka.extern.AbrManager.PlayerInterface ) : any ;
+    /**
      * Updates manager's variants collection.
      * Returns true if the variants are updated. Returns false if the variants
      * are equal.
@@ -3814,6 +3894,10 @@ declare namespace shaka.extern.AbrManager {
    * A factory for creating the abr manager.
    */
   type Factory = ( ) => shaka.extern.AbrManager ;
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/abr_manager.js
+declare namespace shaka.extern.AbrManager {
+  type PlayerInterface = { getBufferedInfo : ( ) => shaka.extern.BufferedRange [] , getCurrentVariantTotalBandwidth : ( ) => number | null , getPresentationTime : ( ) => number } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/abr_manager.js
 declare namespace shaka.extern.AbrManager {
@@ -3871,6 +3955,14 @@ declare namespace shaka.extern.AdaptationSetCriteria {
    * A factory for creating the AdaptationSetCriteria.
    */
   type Factory = ( ) => shaka.extern.AdaptationSetCriteria ;
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/ads.js
+declare namespace shaka.extern {
+  type Ad = { clickThroughUrl ? : string | null , duration ? : number , id ? : string , layouts ? : shaka.extern.AdCreativeSignaling.LayoutOption [] , loop ? : boolean , mimeType ? : string | null , skipFor ? : number | null , skipOffset ? : number | null , tracking ? : shaka.extern.AdCreativeSignaling.TrackingEvent [] , uri ? : string | null } ;
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/ads.js
+declare namespace shaka.extern {
+  type AdBreak = { ads : shaka.extern.Ad [] , canJump ? : boolean , endTime ? : number , id ? : string , once ? : boolean , playoutLimit ? : number | null , resolutionTimeOffset ? : number , resumeOffset ? : number | null , startTime : number , timelineRange ? : boolean } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/ads.js
 declare namespace shaka.extern {
@@ -3950,6 +4042,10 @@ declare namespace shaka.extern {
    */
   interface IAdManager extends EventTarget {
     addAdUrlInterstitial (url : string ) : Promise < any > ;
+    /**
+     * Adds an ad break, whose ads are played or presented as interstitials.
+     */
+    addCustomAdBreak (adBreak : shaka.extern.AdBreak ) : any ;
     addCustomInterstitial (interstitial : shaka.extern.AdInterstitial ) : any ;
     addMediaTailorTrackingUrl (url : string ) : any ;
     /**
@@ -4084,7 +4180,7 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/codecs.js
 declare namespace shaka.extern {
-  type SpatialVideoInfo = { hfov : number | null , projection : string | null } ;
+  type SpatialVideoInfo = { hfov : number | null , projection : string | null , stereoLayout : string | null } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/codecs.js
 declare namespace shaka.extern {
@@ -4294,7 +4390,7 @@ declare namespace shaka.extern.ManifestParser {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/manifest_parser.js
 declare namespace shaka.extern.ManifestParser {
-  type PlayerInterface = { addFont : (a : string , b : string ) => any , disableStream : (a : shaka.extern.Stream ) => any , filter : (a : shaka.extern.Manifest ) => Promise < any > , getBandwidthEstimate : ( ) => number , getStreamingRetryParameters : ( ) => shaka.extern.RetryParameters , isLowLatencyMode : ( ) => boolean , makeTextStreamsForClosedCaptions : (a : shaka.extern.Manifest ) => any , networkingEngine : shaka.net.NetworkingEngine , newDrmInfo : (a : shaka.extern.Stream ) => any , onError : (a : shaka.util.Error ) => any , onEvent : shaka.util.EventManager.ListenerType , onManifestUpdated : ( ) => any , onMetadata : (a : string , b : number , c : number | null , d : shaka.extern.MetadataFrame [] ) => Promise < any > , onScte35Event : (a : shaka.extern.Scte35Event ) => any , onSegmentReceived : (a : number , b : number ) => any , onTimelineRegionAdded : (a : shaka.extern.TimelineRegionInfo ) => any , updateDuration : ( ) => any } ;
+  type PlayerInterface = { addFont : (a : string , b : string ) => any , disableStream : (a : shaka.extern.Stream ) => any , filter : (a : shaka.extern.Manifest ) => Promise < any > , getBandwidthEstimate : ( ) => number , getStreamingRetryParameters : ( ) => shaka.extern.RetryParameters , isLowLatencyMode : ( ) => boolean , makeTextStreamsForClosedCaptions : (a : shaka.extern.Manifest ) => any , networkingEngine : shaka.net.NetworkingEngine , newDrmInfo : (a : shaka.extern.Stream ) => any , onError : (a : shaka.util.Error ) => any , onEvent : shaka.util.EventManager.ListenerType , onManifestUpdated : ( ) => any , onMetadata : (a : string , b : number , c : number | null , d : shaka.extern.MetadataFrame [] ) => Promise < any > , onScte35Event : (a : shaka.extern.Scte35Event ) => any , onSegmentReceived : (a : number , b : number ) => any , onTimelineRegionAdded : (a : shaka.extern.TimelineRegionInfo ) => any , updateDuration : ( ) => any , urlParamsStateResolver ? : shaka.extern.UrlParamsStateResolver } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/metadata_parser.js
 declare namespace shaka.extern {
@@ -4518,7 +4614,7 @@ declare namespace shaka.extern {
      * Subscribes to a track, delivering its objects to the callback until
      * unsubscribed. Resolves with the track alias assigned by the publisher.
      * @param startLocation Where delivery should begin, for a subscription that is not meant to start at the live edge, which is what a seek into published-but-not-yet-received content needs. Every draft carries it, though not alike: draft-18 in the SUBSCRIPTION_FILTER parameter, draft-20 in LOCATION_FILTER. A publisher may still refuse it, in which case the subscription fails rather than silently starting somewhere else.
-     * @param joinCurrentGroup Also deliver the Group the live edge is in from its first Object, rather than only what comes after the subscription starts. MSF requires it of the catalog, whose current state is the first Object of the latest Group plus the ones after it. Draft-18 does it with a Joining FETCH and draft-20 with FILL_PARAMETERS; the Objects arrive on the same callback as the subscription's, in Location order and without repeats. A session that cannot do it, or whose publisher does not answer in time, delivers only what the subscription does.
+     * @param joinCurrentGroup Also deliver what was published before the subscription: the Group the live edge is in from its first Object, or, with a startLocation, everything from the start of its Group, since a subscription only forwards what is published after it. MSF requires it of the catalog, whose current state is the first Object of the latest Group plus the ones after it, and a seek needs it to get older media at all. Draft-18 does it with a Joining FETCH (Absolute for a startLocation) and draft-20 with FILL_PARAMETERS; the Objects arrive on the same callback as the subscription's, in Location order and without repeats. A session that cannot do it, or whose publisher does not answer in time, delivers only what the subscription does.
      */
     subscribe (namespace : string [] | null , trackName : string , callback : shaka.extern.MsfObjectCallback , startLocation ? : shaka.extern.MsfLocation | null , joinCurrentGroup ? : boolean ) : Promise < any | null > ;
     /**
@@ -4553,8 +4649,9 @@ declare namespace shaka.extern {
   interface MsfPackaging {
     /**
      * Creates a segmenter for the track this instance described. Called each
-     * time the stream's segment index is created, so a track that is unsubscribed
-     * and resubscribed starts from a clean segmenter.
+     * time the stream's segment index is created or its subscription is
+     * replaced, so a track that is unsubscribed and resubscribed starts from a
+     * clean segmenter.
      * @param codec The negotiated draft's primitive codec. A packaging whose objects carry MoQT-encoded fields -- Object Properties, for one -- needs it, because that encoding changed between draft-16 and draft-18 and the object bytes alone do not say which one they are in. Packagings that read no such field ignore it.
      */
     createSegmenter (codec ? : shaka.extern.MsfCodec | null ) : shaka.extern.MsfSegmenter ;
@@ -4562,7 +4659,7 @@ declare namespace shaka.extern {
      * Inspects a catalog track and describes how to present it, or returns null
      * if this packaging cannot handle the track, in which case the track is
      * skipped. Called once per track, before any objects arrive.
-     * @param initData The track's resolved initialization data, empty when the catalog carries none. Its meaning is packaging-specific: an MP4 initialization segment for CMAF, PAT/PMT transport packets for m2ts.
+     * @param initData The track's resolved initialization data, empty when the catalog carries none. Its meaning is packaging-specific: an MP4 initialization segment for CMAF, PAT/PMT transport packets for mpeg2ts.
      */
     describeTrack (track : any | null , initData : Uint8Array ) : shaka.extern.MsfTrackDescription | null ;
   }
@@ -4580,7 +4677,7 @@ declare namespace shaka.extern {
   /**
    * One segment, ready to append, produced from one or more MoQT objects.
    */
-  type MsfSegment = { data : Uint8Array , discontinuitySequence : number , duration : number , startTime : number , timestampOffset : number } ;
+  type MsfSegment = { data : Uint8Array , discontinuitySequence : number , duration : number , group ? : any | null , independent : boolean , startTime : number , timestampOffset : number } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/msf_packaging.js
 declare namespace shaka.extern {
@@ -4595,6 +4692,13 @@ declare namespace shaka.extern {
      * they are the signal that a Group has ended.
      */
     push (obj : shaka.extern.MsfObject ) : shaka.extern.MsfSegment [] ;
+    /**
+     * Frees whatever the segmenter holds. Called once, when the parser drops
+     * the segmenter: its stream is closed, its subscription is replaced after a
+     * seek, push() failed, or the parser stops. push() is not called after it.
+     * Implementing this is optional.
+     */
+    release ( ) : any ;
   }
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/msf_packaging.js
@@ -4747,6 +4851,16 @@ declare namespace shaka.extern {
      */
     getAllManifests ( ) : Promise < Map < number , shaka.extern.ManifestDB > > ;
     /**
+     * Get the keys of all the segments stored in this cell.  Since these are
+     * only the keys and not the segment data, it is assumed that it is feasible
+     * to have them all in memory at one time.
+     *
+     * This is used to find segments that no manifest references any more, so
+     * they can be removed.  If a cell does not implement it, its orphaned
+     * segments will not be removed.
+     */
+    getAllSegmentKeys ( ) : Promise < number [] > ;
+    /**
      * Get a group of manifests using their keys to identify them. If any key is
      * not found, the promise chain will be rejected.
      */
@@ -4836,7 +4950,7 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/offline.js
 declare namespace shaka.extern {
-  type StreamDB = { audioSamplingRate : number | null , channelsCount : number | null , closedCaptions : Map < string , string > | null , codecs : string , colorGamut ? : string , encrypted : boolean , external : boolean , fastSwitching : boolean , forced : boolean , frameRate ? : number , groupId : string | null , hdr ? : string , height : number | null , id : number , isAudioMuxedInVideo : boolean , isIframe : boolean , keyIds : Set < string > , kind ? : string , label : string | null , language : string , mimeType : string , originalId : string | null , originalLanguage ? : string | null , pixelAspectRatio ? : string , preselection : shaka.extern.Preselection | null , primary : boolean , roles : string [] , segments : shaka.extern.SegmentDB [] , spatialAudio : boolean , tilesLayout ? : string , type : string , variantIds : number [] , videoLayout ? : string , width : number | null } ;
+  type StreamDB = { accessibilityPurpose : shaka.media.ManifestParser.AccessibilityPurpose | null , audioSamplingRate : number | null , channelsCount : number | null , closedCaptions : Map < string , string > | null , codecs : string , colorGamut ? : string , encrypted : boolean , external : boolean , fastSwitching : boolean , forced : boolean , frameRate ? : number , groupId : string | null , hdr ? : string , height : number | null , id : number , isAudioMuxedInVideo : boolean , isIframe : boolean , keyIds : Set < string > , kind ? : string , label : string | null , language : string , mimeType : string , originalId : string | null , originalLanguage ? : string | null , pixelAspectRatio ? : string , preselection : shaka.extern.Preselection | null , primary : boolean , roles : string [] , segments : shaka.extern.SegmentDB [] , spatialAudio : boolean , tilesLayout ? : string , type : string , variantIds : number [] , videoLayout ? : string , width : number | null } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/offline_compat_v1.js
 declare namespace shaka.extern {
@@ -4880,7 +4994,7 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
-  type AbrConfiguration = { advanced : shaka.extern.AdvancedAbrConfiguration , allowAudioFallback : boolean , bandwidthDowngradeTarget : number , bandwidthUpgradeTarget : number , cacheLoadThreshold : number , clearBufferSwitch : boolean , defaultBandwidthEstimate : number , droppedFrames : boolean , enabled : boolean , ignoreDevicePixelRatio : boolean , minTimeToSwitch : number , preferNetworkInformationBandwidth : boolean , restrictToElementSize : boolean , restrictToScreenSize : boolean , restrictions : shaka.extern.Restrictions , safeMarginSwitch : number , switchInterval : number , useNetworkInformation : boolean } ;
+  type AbrConfiguration = { advanced : shaka.extern.AdvancedAbrConfiguration , allowAudioFallback : boolean , bandwidthDowngradeTarget : number , bandwidthUpgradeTarget : number , cacheLoadThreshold : number , clearBufferSwitch : boolean , defaultBandwidthEstimate : number , droppedFrames : boolean , enabled : boolean , ignoreDevicePixelRatio : boolean , minBufferAheadToUpgrade : number , minTimeToSwitch : number , preferNetworkInformationBandwidth : boolean , restrictToElementSize : boolean , restrictToScreenSize : boolean , restrictions : shaka.extern.Restrictions , safeMarginSwitch : number , switchInterval : number , useNetworkInformation : boolean } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
@@ -4888,7 +5002,7 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
-  type AdsConfiguration = { allowPreloadOnDomElements : boolean , allowStartInMiddleOfInterstitial : boolean , customPlayheadTracker : boolean , disableDASHInterstitial : boolean , disableHLSInterstitial : boolean , disablePlayedLinearAdSkip : boolean , disableSVTA : boolean , disableSnapback : boolean , disableTrackingEvents : boolean , disableTrackingForPlayedLinearAds : boolean , interstitialCooldown : number , interstitialPreloadAheadTime : number , skipPlayDetection : boolean , supportsMultipleMediaElements : boolean } ;
+  type AdsConfiguration = { allowStartInMiddleOfInterstitial : boolean , customPlayheadTracker : boolean , disableDASHInterstitial : boolean , disableHLSInterstitial : boolean , disablePlayedLinearAdSkip : boolean , disableSVTA : boolean , disableSnapback : boolean , disableTrackingEvents : boolean , disableTrackingForPlayedLinearAds : boolean , interstitialCooldown : number , interstitialPreloadAheadTime : number , maxConcurrentMediaElements : number , skipPlayDetection : boolean } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
@@ -4900,7 +5014,7 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
-  type AudioPreference = { channelCount : number , codec : string , label : string , language : string , role : string , spatialAudio : boolean } ;
+  type AudioPreference = { accessibilityPurpose : string , channelCount : number , codec : string , label : string , language : string , role : string , spatialAudio : boolean } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
@@ -4940,7 +5054,7 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
-  type DrmConfiguration = { advanced : { [ key: string ]: shaka.extern.AdvancedDrmConfiguration } | null , clearKeys : { [ key: string ]: string } , defaultAudioRobustnessForWidevine : string , defaultVideoRobustnessForWidevine : string , delayLicenseRequestUntilPlayed : boolean , failureCallback : (a : shaka.util.Error ) => any , ignoreDuplicateInitData : boolean , initDataTransform ? : shaka.extern.InitDataTransform , keepDrmEngineOnDetach : boolean , keySystemsMapping : { [ key: string ]: string } , logLicenseExchange : boolean , minHdcpVersion : string , parseInbandPsshEnabled : boolean , persistentSessionOnlinePlayback : boolean , persistentSessionsMetadata : shaka.extern.PersistentSessionMetadata [] , preferredKeySystems : string [] , renewalIntervalSec : number , retryParameters : shaka.extern.RetryParameters , servers : { [ key: string ]: string } , updateExpirationTime : number } ;
+  type DrmConfiguration = { advanced : { [ key: string ]: shaka.extern.AdvancedDrmConfiguration } | null , clearKeys : { [ key: string ]: string } , defaultAudioRobustnessForWidevine : string , defaultVideoRobustnessForWidevine : string , delayLicenseRequestUntilPlayed : boolean , failureCallback : (a : shaka.util.Error ) => any , ignoreDuplicateInitData : boolean , initDataTransform ? : shaka.extern.InitDataTransform , keepDrmEngineOnDetach : boolean , keySystemsMapping : { [ key: string ]: string } , logLicenseExchange : boolean , minHdcpVersion : string , parseInbandPsshEnabled : boolean , persistentSessionOnlinePlayback : boolean , persistentSessionsMetadata : shaka.extern.PersistentSessionMetadata [] , preferredKeySystems : string [] , renewalIntervalSec : number , retryParameters : shaka.extern.RetryParameters , servers : { [ key: string ]: string } , updateExpirationTime : number , useSessionLocator : boolean } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
@@ -5036,7 +5150,7 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
-  type MsfManifestConfiguration = { authorizationToken : string , catalogPreprocessor : (a : any ) => any , fingerprintUri : string , namespaces : string [] , version : shaka.config.MsfVersion } ;
+  type MsfManifestConfiguration = { authorizationToken : string , catalogPreprocessor : (a : any ) => any , catalogTrackName : string , fingerprintUri : string , namespaces : string [] , version : shaka.config.MsfVersion } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
@@ -5072,7 +5186,7 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
-  type QueueConfiguration = { autoPlayNext : boolean , preloadNextUrlWindow : number , preloadPrevItem : boolean , repeatMode : shaka.config.RepeatMode } ;
+  type QueueConfiguration = { autoPlayNext : boolean , autoPlayNextDelay : number , preloadNextUrlWindow : number , preloadPrevItem : boolean , repeatMode : shaka.config.RepeatMode } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
@@ -5080,7 +5194,7 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
-  type SpeechToTextConfiguration = { enabled : boolean , languagesToTranslate : string [] , maxTextLength : number , processLocally : boolean } ;
+  type SpeechToTextConfiguration = { enabled : boolean , languagesToTranslate : string [] , processLocally : boolean } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
@@ -5100,11 +5214,11 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
-  type TextDisplayerConfiguration = { backgroundColor : string , backgroundOpacity : number , characterEdgeStyle : shaka.config.CharacterEdgeStyle , fontColor : string , fontFamily : string , fontOpacity : number , fontScaleFactor : number , positionArea : shaka.config.PositionArea , subtitleDelay : number , suspendRenderingWhenHidden : boolean } ;
+  type TextDisplayerConfiguration = { backgroundColor : string , backgroundOpacity : number , characterEdgeStyle : shaka.config.CharacterEdgeStyle , fontColor : string , fontFamily : string , fontOpacity : number , fontScaleFactor : number , fontVariant : string , positionArea : shaka.config.PositionArea , subtitleDelay : number , suspendRenderingWhenHidden : boolean , windowColor : string , windowOpacity : number } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
-  type TextPreference = { forced : boolean , format : string , language : string , role : string } ;
+  type TextPreference = { accessibilityPurpose : string , forced : boolean , format : string , language : string , role : string } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
@@ -5116,7 +5230,7 @@ declare namespace shaka.extern {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
-  type TimelineRegionInfo = { endTime : number , eventNode : shaka.extern.xml.Node | null , id : string , schemeIdUri : string , startTime : number , timescale : number , urlParams ? : ( ( ) => string ) | null , value : string , values ? : shaka.extern.MetadataFrame [] } ;
+  type TimelineRegionInfo = { endTime : number , eventNode : shaka.extern.xml.Node | null , id : string , schemeIdUri : string , startTime : number , timescale : number , urlParams ? : ( shaka.extern.UrlParamsFunction ) | null , value : string , values ? : shaka.extern.MetadataFrame [] } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
@@ -5129,6 +5243,14 @@ declare namespace shaka.extern {
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
   type TrackList = shaka.extern.Track [] ;
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
+declare namespace shaka.extern {
+  type UrlParamsFunction = (a ? : shaka.extern.UrlParamsStateResolver ) => string ;
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
+declare namespace shaka.extern {
+  type UrlParamsStateResolver = (a : string , b : string ) => string | null ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/player.js
 declare namespace shaka.extern {
@@ -5149,6 +5271,12 @@ declare namespace shaka.extern {
    * in the player.
    */
   interface IQueueManager extends shaka.util.IDestroyable, EventTarget {
+    /**
+     * Cancels the pending advance to the next item, scheduled when the current
+     * item ends and <code>queue.autoPlayNextDelay</code> is greater than 0.
+     * The current item stays loaded.  Does nothing if no advance is pending.
+     */
+    cancelAutoPlayNext ( ) : any ;
     /**
      * Called by the Player to provide an updated configuration any time it
      * changes.
@@ -5237,11 +5365,27 @@ declare namespace shaka.extern.AdCreativeSignaling {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/svta-ad-creative-signaling.js
 declare namespace shaka.extern.AdCreativeSignaling {
-  type CarriageEnvelope = { features ? : { remoteFields : boolean } , payload : ( shaka.extern.AdCreativeSignaling.Slot | shaka.extern.AdCreativeSignaling.Pod | shaka.extern.AdCreativeSignaling.TrackingEvent | shaka.extern.AdCreativeSignaling.Verification ) [] , type ? : string , version ? : number } ;
+  type AssetLayout = { fit ? : string , id ? : string , type ? : string , uri ? : string , viewport ? : string , volume ? : number , zDepth ? : number } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/svta-ad-creative-signaling.js
 declare namespace shaka.extern.AdCreativeSignaling {
-  type Pod = { $remote ? : shaka.extern.AdCreativeSignaling.RemoteFields , duration : number , slots : shaka.extern.AdCreativeSignaling.Slot [] , start ? : number , tracking ? : shaka.extern.AdCreativeSignaling.TrackingEvent [] } ;
+  type CarriageEnvelope = { features ? : { concurrentPresentation ? : boolean , remoteFields ? : boolean } , payload : ( shaka.extern.AdCreativeSignaling.Slot | shaka.extern.AdCreativeSignaling.Pod | shaka.extern.AdCreativeSignaling.TrackingEvent | shaka.extern.AdCreativeSignaling.Verification ) [] , type ? : string , version ? : number } ;
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/svta-ad-creative-signaling.js
+declare namespace shaka.extern.AdCreativeSignaling {
+  type LayoutControl = { assets : shaka.extern.AdCreativeSignaling.AssetLayout [] , primaryContent ? : shaka.extern.AdCreativeSignaling.AssetLayout } ;
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/svta-ad-creative-signaling.js
+declare namespace shaka.extern.AdCreativeSignaling {
+  type LayoutOption = { layout : shaka.extern.AdCreativeSignaling.LayoutControl , type : string } ;
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/svta-ad-creative-signaling.js
+declare namespace shaka.extern.AdCreativeSignaling {
+  type MediaReference = { id ? : string , type : string , uri : string } ;
+}
+// Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/svta-ad-creative-signaling.js
+declare namespace shaka.extern.AdCreativeSignaling {
+  type Pod = { $remote ? : shaka.extern.AdCreativeSignaling.RemoteFields , duration : number , id ? : string , slots : shaka.extern.AdCreativeSignaling.Slot [] , start ? : number , tracking ? : shaka.extern.AdCreativeSignaling.TrackingEvent [] } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/svta-ad-creative-signaling.js
 declare namespace shaka.extern.AdCreativeSignaling {
@@ -5249,7 +5393,7 @@ declare namespace shaka.extern.AdCreativeSignaling {
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/svta-ad-creative-signaling.js
 declare namespace shaka.extern.AdCreativeSignaling {
-  type Slot = { $remote ? : shaka.extern.AdCreativeSignaling.RemoteFields , clickThrough ? : string , duration : number , identifiers : shaka.extern.AdCreativeSignaling.AdIdentifier [] , skipOffset ? : number , start : number , tracking ? : shaka.extern.AdCreativeSignaling.TrackingEvent [] , type ? : string , verifications ? : shaka.extern.AdCreativeSignaling.Verification [] } ;
+  type Slot = { $remote ? : shaka.extern.AdCreativeSignaling.RemoteFields , clickThrough ? : string , duration : number , id ? : string , identifiers : shaka.extern.AdCreativeSignaling.AdIdentifier [] , layoutOptions ? : shaka.extern.AdCreativeSignaling.LayoutOption [] , media ? : shaka.extern.AdCreativeSignaling.MediaReference [] , skipOffset ? : number , start : number , tracking ? : shaka.extern.AdCreativeSignaling.TrackingEvent [] , type ? : string , verifications ? : shaka.extern.AdCreativeSignaling.Verification [] } ;
 }
 // Generated from /home/runner/work/shaka-player/shaka-player/externs/shaka/svta-ad-creative-signaling.js
 declare namespace shaka.extern.AdCreativeSignaling {

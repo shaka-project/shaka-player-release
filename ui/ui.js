@@ -12,6 +12,7 @@ goog.provide('shaka.ui.Overlay.TrackLabelFormat');
 goog.require('goog.asserts');
 goog.require('shaka.Deprecate');
 goog.require('shaka.Player');
+goog.require('shaka.config.FontFamily');
 goog.require('shaka.device.DeviceFactory');
 goog.require('shaka.device.IDevice');
 goog.require('shaka.log');
@@ -310,6 +311,12 @@ shaka.ui.Overlay = class {
       mediaSessionActions.push('enterpictureinpicture');
     }
 
+    // Jump between chapters with Option on Apple devices, where
+    // Ctrl with an arrow switches desktops, and with Ctrl elsewhere, where Alt
+    // with an arrow goes back and forward in the history.
+    const device = shaka.device.DeviceFactory.getDevice();
+    const chapterModifier = device.isApplePlatform() ? 'Option+' : 'Ctrl+';
+
     const config = {
       controlPanelElements,
       topControlPanelElements: [
@@ -378,6 +385,7 @@ shaka.ui.Overlay = class {
       fastForwardRates: [2, 4, 8, 1],
       rewindRates: [-1, -2, -4, -8],
       addSeekBar: true,
+      enableSeekBarWheel: false,
       customContextMenu: true,
       castReceiverAppId: '',
       castAndroidReceiverCompatible: false,
@@ -417,6 +425,7 @@ shaka.ui.Overlay = class {
       enableTooltips: true,
       keyboardSeekDistance: 5,
       keyboardLargeSeekDistance: 60,
+      holdToSpeedUpRate: 2,
       fullScreenElement: this.videoContainer_,
       showAudioChannelCountVariants: true,
       seekOnTaps: false,
@@ -425,6 +434,8 @@ shaka.ui.Overlay = class {
       refreshTickInSeconds: 0.125,
       displayInVrMode: false,
       defaultVrProjectionMode: 'equirectangular',
+      defaultVrStereoLayout: 'mono',
+      vrStereoTextDisparity: 0.01,
       preferVideoFullScreenInVisionOS: true,
       showAudioCodec: true,
       showVideoCodec: true,
@@ -434,6 +445,8 @@ shaka.ui.Overlay = class {
       shortcuts: {
         small_rewind: 'ArrowLeft',
         small_fast_forward: 'ArrowRight',
+        seek_backward: 'j',
+        seek_forward: 'l',
         large_rewind: 'PageDown',
         large_fast_forward: 'PageUp',
         home: 'Home',
@@ -448,12 +461,25 @@ shaka.ui.Overlay = class {
         take_screenshot: 'u',
         last_frame: ',',
         next_frame: '.',
+        previous_video: 'Shift+P',
+        next_video: 'Shift+N',
+        previous_chapter: chapterModifier + 'ArrowLeft',
+        next_chapter: chapterModifier + 'ArrowRight',
+        increase_captions_size: '+',
+        decrease_captions_size: '-',
+        vr_look_left: 'a',
+        vr_look_right: 'd',
+        vr_look_up: 'w',
+        vr_look_down: 's',
+        vr_zoom_in: ']',
+        vr_zoom_out: '[',
       },
       menuOpenUntilUserClosesIt: true,
       allowTogglePresentationTime: true,
       showRemainingTimeInPresentationTime: false,
       enableVrDeviceMotion: true,
       enableVrWheelZoom: false,
+      enableVrPad: true,
       showUIAlways: false,
       showUIAlwaysOnAudioOnly: true,
       preferIntlDisplayNames: true,
@@ -467,17 +493,47 @@ shaka.ui.Overlay = class {
       },
       captionsStyles: true,
       captionsFontScaleFactors: [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2],
+      captionsFontStyles: [
+        {
+          fontFamily: shaka.config.FontFamily.DEFAULT,
+        },
+        {
+          fontFamily: shaka.config.FontFamily.MONOSPACED_SERIF,
+        },
+        {
+          fontFamily: shaka.config.FontFamily.PROPORTIONAL_SERIF,
+        },
+        {
+          fontFamily: shaka.config.FontFamily.MONOSPACED_SANS_SERIF,
+        },
+        {
+          fontFamily: shaka.config.FontFamily.PROPORTIONAL_SANS_SERIF,
+        },
+        {
+          fontFamily: shaka.config.FontFamily.CASUAL,
+        },
+        {
+          fontFamily: shaka.config.FontFamily.CURSIVE,
+        },
+        {
+          fontFamily: shaka.config.FontFamily.SMALL_CAPITALS,
+          fontVariant: 'small-caps',
+        },
+      ],
       captionsStyleElements: [
         'captions-font-family',
         'captions-font-color',
         'captions-size',
         'captions-background-color',
         'captions-background-opacity',
+        'captions-window-color',
+        'captions-window-opacity',
         'captions-character-edge-style',
         'captions-font-opacity',
         'captions-position',
         'captions-style-reset',
       ],
+      captionsStyleDefaults: {},
       documentPictureInPicture: {
         enabled: true,
         preferInitialWindowPlacement: false,
@@ -486,6 +542,12 @@ shaka.ui.Overlay = class {
       showUIOnPaused: true,
       customTrackLabel: (defaultLabel, track, type) => '',
       showBufferingSpinner: true,
+      showUpNext: true,
+      saveScreenshotFormat: 'png',
+      saveScreenshotQuality: 1,
+      saveScreenshotName: (video, format) => {
+        return 'videoframe_' + video.currentTime.toFixed(3) + '.' + format;
+      },
     };
 
     if (goog.DEBUG) {
@@ -505,8 +567,10 @@ shaka.ui.Overlay = class {
       config.customContextMenu = false;
       config.singleClickForPlayAndPause = false;
       config.seekOnTaps = true;
+      // Dragging the view is easier than pressing small arrows on a touch
+      // screen.
+      config.enableVrPad = false;
       config.enableTooltips = false;
-      const device = shaka.device.DeviceFactory.getDevice();
       config.enableFullscreenOnRotation = device.getBrowserEngine() !==
           shaka.device.IDevice.BrowserEngine.WEBKIT;
       config.forceLandscapeOnFullscreen = true;
@@ -532,6 +596,8 @@ shaka.ui.Overlay = class {
       config.singleClickForPlayAndPause = false;
       config.enableTooltips = false;
       config.doubleClickForFullscreen = false;
+      config.enableVrPad = false;
+      config.showUpNext = false;
       config.controlPanelElements = [
         'play_pause',
         'time_and_duration',
@@ -545,6 +611,8 @@ shaka.ui.Overlay = class {
       config.singleClickForPlayAndPause = false;
       config.enableTooltips = false;
       config.doubleClickForFullscreen = false;
+      // The arrows of the remote move the focus between the controls.
+      config.enableVrPad = false;
       // Smart TVs adjust volume with the remote, so replace the composite
       // mute_volume element (mute button + volume slider) with a standalone
       // mute button: keep the mute control but hide the volume slider.
@@ -570,7 +638,6 @@ shaka.ui.Overlay = class {
       config.showBufferingSpinner = false;
     }
 
-    const device = shaka.device.DeviceFactory.getDevice();
     if (device.getDeviceType() == shaka.device.IDevice.DeviceType.APPLE_VR) {
       config.enableVrDeviceMotion = false;
     }

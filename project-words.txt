@@ -2,6 +2,8 @@
 abrstatuschanged
 abrtest
 haspopup
+labelledby
+menuitemcheckbox
 menuitemradio
 adblocker
 audiofocuspaused
@@ -11,10 +13,13 @@ audiolang
 audiotrackchange
 audiotrackchanged
 audiotrackschanged
+autoplaynextcancelled
+autoplaynextscheduled
 autoplaying
 boundarycrossed
 bufferappending
 canupdatestarttime
+canvastext
 captionselectionupdated
 caststatuschanged
 channelcount
@@ -85,6 +90,7 @@ spacebar
 stalldetected
 startstreaming
 statechanged
+stereoscopicmodechanged
 submenuclose
 submenuopen
 textchanged
@@ -104,8 +110,11 @@ uiupdated
 unlisten
 unloop
 unmutes
+valuetext
 variantchanged
 vrstatuschanged
+webglcontextlost
+webglcontextrestored
 webkitcurrentplaybacktargetiswirelesschanged
 webkitkeyadded
 webkitkeyerror
@@ -162,6 +171,7 @@ preloaders
 prio
 programinformation
 seekbar
+sfixed
 statelessly
 stringifiers
 styleable
@@ -213,6 +223,7 @@ Clearkeys
 Clutz
 codem
 cooldown
+Corsiva
 cssnano
 hbbtv
 Conax
@@ -228,7 +239,9 @@ Fairplay
 gstreamer
 Gumlet
 GPAC
+Handlee
 Hisense
+Hyperlegible
 isoboxer
 Jwplayer
 Kaltura
@@ -321,7 +334,9 @@ dvvc
 ebml
 ebsp
 ebutts
+edts
 edtyp
+elst
 emsg
 enca
 encv
@@ -393,6 +408,7 @@ mvhd
 nalu
 nalus
 nclx
+nenc
 notsmooth
 obus
 packetized
@@ -406,6 +422,7 @@ postroll
 preroll
 prft
 prji
+prhd
 pssh
 psshs
 qpprime
@@ -421,6 +438,7 @@ schi
 schm
 scte
 sdtp
+segmenters
 segs
 senc
 sepiff
@@ -432,6 +450,7 @@ smhd
 smpte
 sntp
 soun
+squeezeback
 srcs
 ssai
 ssim
@@ -441,6 +460,7 @@ stco
 stpp
 stsc
 stsd
+svhd
 stsz
 sttg
 stts
@@ -533,8 +553,10 @@ halfequirectangular
 hequ
 hfov
 highp
+multiview
 nospatialvideoinfo
 spatialvideoinfo
+stri
 xyzw
 
 # DASH
@@ -561,7 +583,6 @@ KEYID
 QUERYPARAM
 streamingkeydelivery
 TARGETDURATION
-SQUEEZECURRENT
 
 # MSF (Media over QUIC Transport Streaming format)
 cmsf
